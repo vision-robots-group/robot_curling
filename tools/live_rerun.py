@@ -16,7 +16,13 @@ Panels (choose with --show, default "curling" = field,top,cameras):
             marker it detects, /cmd_vel, line to the goal. A status panel on top says where
             the pose comes from, what each camera sees now, and how old everything is.
             A marker box turns GREEN while a camera sees it (label: which camera).
-  top       robot-centred view (x forward, y left): lidar, markers per camera, 1-5 m rings
+  top       robot-centred view (x forward, y left): lidar, markers per camera, 1-5 m rings, and the
+            LIDAR HISTOGRAM the agent drives with (/obj_detect, tools/hist_view.py): bins red < safe,
+            orange < danger zone, MAGENTA = merged by gap filling, grey = unknown; every gap between
+            two near objects with its width (bins = what the gap filling checks, points = the real
+            gap in the lidar points) and verdict merged / OPEN / TOO NARROW (open, but < robot +
+            10 cm); thin lines = the agent's zones (front corridor, front cone, side sectors).
+            The same histogram is drawn on the robot in the field view (field/robot/hist).
   cameras   the images WITH boxes from the detectors (/marker_bb_image, /marker_bb_image_oak);
             with --raw: the plain compressed camera images instead (no detector needed)
   plots     distance and angle of every marker per camera, and the robot pose, over time
@@ -41,6 +47,8 @@ Usage (robot_mode, from the robot_curling folder):
   python3 tools/live_rerun.py --show field,plots --target goal_corner_left
   python3 tools/live_rerun.py --raw                    # plain camera images, no detector needed
   python3 tools/live_rerun.py --save live.rrd          # record to a file instead of opening the viewer
+The status panel also shows the agent's state (CRUISE, TURN_AWAY, ... from /rosout) and the last
+localization events (sweep, anchor, pan-tilt lock, rejected fixes).
 """
 import argparse
 import collections
@@ -56,13 +64,17 @@ import rerun as rr
 import rerun.blueprint as rrb
 import yaml
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
+from rcl_interfaces.msg import Log
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, JointState, LaserScan
+from std_msgs.msg import Float32MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
 import field_model as fm
+import hist_view as hv
 
 try:
     from robot_interfaces.msg import DetectionArray
@@ -136,7 +148,8 @@ def load_config(path):
     goal = TARGETS.get(goal_name, TARGETS['penalty_mark'])
     if 'goal_x' in agent and 'goal_y' in agent:
         goal_name, goal = 'goal', (float(agent['goal_x']), float(agent['goal_y']))
-    return dict(markers=markers, goal_name=goal_name, goal=goal,
+    hist = cfg.get('detection_node', {}).get('ros__parameters', {})
+    return dict(markers=markers, goal_name=goal_name, goal=goal, hist=hist, agent=agent,
                 tag_size=float(det.get('marker_size_m', 0.1402)),
                 fov_range=float(loc.get('camera_max_distance_m', 4.0)))
 
@@ -196,7 +209,8 @@ def blueprint(show):
             eye_controls=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=[-4.5, 0.0, 5.5],
                                            look_target=[0.0, 0.0, 0.0], eye_up=[0.0, 0.0, 1.0]),
             # the 1-5 m rings follow the robot on the field too, but start hidden (eye icon)
-            overrides={'field/robot/rings': rrb.EntityBehavior(visible=False)},
+            overrides={'field/robot/rings': rrb.EntityBehavior(visible=False),
+                       'field/robot/agent': rrb.EntityBehavior(visible=False)},
         ))
     if 'top' in show:
         left.append(rrb.Spatial3DView(
@@ -260,6 +274,12 @@ class LiveRerun(Node):
         self.pan_cmd = None          # (time, pan, tilt) last aim command on /ugv/pt_cmd (localization)
         self.jsp_pan = None          # (time, pan) last pan joint_state_publisher sent on /ugv/joint_states
         self.info_text = None
+        self.hist_shim = hv.team(config['hist']) if hv.DetectionNode is not None else None
+        self.scan_robot = None       # (time, distances, angles) of the last scan, robot frame (as LidarSubscriber)
+        self.gaps = []               # last gap analysis
+        self.hist_t = None
+        self.agent_state = None      # (time, state) from the agent's log
+        self.events = collections.deque(maxlen=4)   # last localization / agent events (time, text)
 
         self.image_topics = {}
         if 'cameras' in show:
@@ -273,6 +293,8 @@ class LiveRerun(Node):
             self.create_timer(5.0, self.check_images)
         if 'top' in show or self.field_on:
             self.create_subscription(LaserScan, '/scan', self.on_scan, BEST_EFFORT)
+            self.create_subscription(Float32MultiArray, '/obj_detect', self.on_hist, 10)
+            self.create_subscription(Log, '/rosout', self.on_log, 50)
         if DetectionArray is not None:
             for topic, (name, colour) in MARKER_TOPICS.items():
                 self.create_subscription(DetectionArray, topic,
@@ -296,6 +318,7 @@ class LiveRerun(Node):
             rr.log('top', rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
             log_robot('top/robot', static=True)
             log_rings('top/rings')
+            self.log_agent_guides('top/agent', static=True)
         if self.field_on:
             self.log_field_scene()
         self.get_logger().info(f'streaming to Rerun ({", ".join(sorted(show))}); Ctrl+C to stop')
@@ -420,6 +443,63 @@ class LiveRerun(Node):
             self.set_now()
             rr.log(f'cameras/{name}', rr.EncodedImage(contents=jpg.tobytes(), media_type='image/jpeg'))
 
+    def log_agent_guides(self, path, static):
+        corridor, cone, sides = hv.agent_guides(self.cfg['agent'])
+        rr.log(f'{path}/corridor', rr.LineStrips3D(corridor, colors=[(255, 255, 255)], radii=0.004), static=static)
+        rr.log(f'{path}/cone', rr.LineStrips3D(cone, colors=[(160, 160, 160)], radii=0.003), static=static)
+        rr.log(f'{path}/sides', rr.LineStrips3D(sides, colors=[(80, 170, 255)], radii=0.004), static=static)
+
+    def on_hist(self, msg: Float32MultiArray):
+        """The histogram the agent uses, + merged bins and gaps from the team's code on the last scan."""
+        data = list(msg.data)
+        hist = list(zip(data[0::2], data[1::2]))
+        if not hist:
+            return
+        merged, gaps = [False] * len(hist), []
+        if self.hist_shim is not None and self.scan_robot is not None and self.now_s() - self.scan_robot[0] < 0.5:
+            try:
+                raw, _, merged_calc, gaps = hv.analyse(self.hist_shim, self.scan_robot[1], self.scan_robot[2])
+                if len(raw) == len(hist):
+                    # merged = published bin closer than the raw bin of the same scan (gap filled)
+                    merged = [m or (math.isfinite(d) and (not math.isfinite(r0) or d < r0 - 1e-3))
+                              for m, (d, _), (r0, _) in zip(merged_calc, hist, raw)]
+            except Exception as e:      # never let the viewer die on a histogram problem
+                self.get_logger().warning(f'histogram analysis failed: {e}', throttle_duration_sec=10.0)
+        self.gaps, self.hist_t = gaps, self.now_s()
+        bw = abs(hist[1][1] - hist[0][1]) if len(hist) > 1 else math.radians(5)
+        safe = self.hist_shim.safe_distance if self.hist_shim else 1.0
+        danger = self.hist_shim.danger_zone if self.hist_shim else 1.2
+        v, c, t = hv.bins_mesh(hist, merged, bw, safe, danger)
+        strips = hv.outline(hist)
+        g_lines = [[(a[0], a[1], 0.03), (b[0], b[1], 0.03)] for g in gaps for a, b in [g['ends']]]
+        g_cols = [hv.GAP_COLOUR[g['verdict']] for g in gaps]
+        g_mid = [((g['ends'][0][0] + g['ends'][1][0]) / 2, (g['ends'][0][1] + g['ends'][1][1]) / 2, 0.05) for g in gaps]
+        g_txt = [f"gap {g['points']:.2f} m (bins {g['bins']:.2f}): {g['verdict'].upper()}" for g in gaps]
+        self.set_now()
+        paths = (['top/hist'] if 'top' in self.show else []) + (['field/robot/hist'] if self.field_on and self.robot else [])
+        for path in paths:
+            rr.log(f'{path}/bins', rr.Mesh3D(vertex_positions=v, vertex_colors=c, triangle_indices=t))
+            rr.log(f'{path}/outline', rr.LineStrips3D(strips, colors=[(255, 255, 255)], radii=0.006))
+            if gaps:
+                rr.log(f'{path}/gaps', rr.LineStrips3D(g_lines, colors=g_cols, radii=0.012))
+                rr.log(f'{path}/gap_labels', rr.Points3D(g_mid, colors=g_cols, radii=0.02, labels=g_txt,
+                                                         show_labels=path.startswith('top')))
+            else:
+                rr.log(f'{path}/gaps', rr.Clear(recursive=False))
+                rr.log(f'{path}/gap_labels', rr.Clear(recursive=False))
+
+    def on_log(self, msg: Log):
+        """Agent state changes and localization events from /rosout (for the status panel)."""
+        text = msg.msg
+        if msg.name == 'agent':
+            if ' -> ' in text:
+                self.agent_state = (self.now_s(), text.split(' -> ')[-1].strip())
+                self.events.append((self.now_s(), f'agent {text}'))
+            elif 'waiting' in text or 'Shutting down' in text:
+                self.events.append((self.now_s(), f'agent: {text}'))
+        elif msg.name == 'localization' and not text.startswith('Field pose'):
+            self.events.append((self.now_s(), text if len(text) < 140 else text[:137] + '...'))
+
     def on_scan(self, msg: LaserScan):
         r = np.asarray(msg.ranges, dtype=np.float32)
         a = msg.angle_min + np.arange(len(r), dtype=np.float32) * msg.angle_increment
@@ -435,6 +515,8 @@ class LiveRerun(Node):
         self.set_now()
         if 'top' in self.show:
             rr.log('top/lidar', rr.Points3D(pts, colors=[COLOURS['lidar']], radii=0.015))
+        d, a = hv.scan_to_robot(msg.ranges, msg.angle_min, msg.angle_increment, msg.range_min, msg.range_max)
+        self.scan_robot = (self.now_s(), d, a)
         if self.field_on and self.robot is not None:
             rr.log('field/robot/lidar', rr.Points3D(pts + [0, 0, 0.03], colors=[COLOURS['lidar']], radii=0.02))
 
@@ -547,6 +629,7 @@ class LiveRerun(Node):
         if first:                     # the robot appears with the first pose (not at 0, 0 before)
             log_robot('field/robot')
             log_rings('field/robot/rings', static=False)
+            self.log_agent_guides('field/robot/agent', static=False)
 
     def on_cmd(self, msg: Twist):
         self.cmd = (self.now_s(), msg.linear.x, msg.angular.z)
@@ -571,7 +654,8 @@ class LiveRerun(Node):
                 state = f'**STOPPED** (last `/field_pose` {age(t)}; odometry/IMU lost?)'
             elif frame != 'map':
                 state = ('**NOT ANCHORED** (frame `odom`: position from the start point, NOT the field; '
-                         f'the first fix needs {FIX_MIN_MARKERS} known markers in one image)')
+                         f'the first fix needs {FIX_MIN_MARKERS} known markers, both cameras together; '
+                         'the start-up sweep turns the pan-tilt to find them)')
             elif self.last_fixable is not None and now - self.last_fixable <= 1.0:
                 state = '**TRACKING** (EKF: odometry + markers)'
             else:
@@ -615,6 +699,19 @@ class LiveRerun(Node):
         if self.cmd is not None:
             cams.append(f'cmd_vel v {self.cmd[1]:+.2f} m/s, w {self.cmd[2]:+.2f} rad/s')
         lines.append('**Cameras:** ' + '  ·  '.join(cams))
+        # 4. agent + lidar histogram + events
+        ag = []
+        if self.agent_state is not None:
+            ag.append(f'agent **{self.agent_state[1]}** (since {now - self.agent_state[0]:.0f} s)')
+        if self.hist_t is not None:
+            if now - self.hist_t > 0.5:
+                ag.append(f'**/obj_detect stopped** ({age(self.hist_t)}): the agent stops (blind)')
+            for g in self.gaps:
+                ag.append(f"gap {g['points']:.2f} m (bins {g['bins']:.2f} m) **{g['verdict']}**")
+        if ag:
+            lines.append('**Agent / lidar:** ' + '  ·  '.join(ag))
+        if self.events:
+            lines.append('**Events:** ' + '  ·  '.join(f'[{now - t:.0f} s] {e}' for t, e in reversed(self.events)))
         text = '\n\n'.join(lines)
         if text != self.info_text:
             self.info_text = text
@@ -721,7 +818,7 @@ def main():
     node = LiveRerun(show, raw=args.raw, max_fps=args.max_fps, config=config)
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

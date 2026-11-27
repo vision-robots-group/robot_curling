@@ -11,7 +11,8 @@ class Agent(Node):
     """
     Reads the lidar histogram and ``/field_pose``, publishes ``/cmd_vel``. State machine:
     CRUISE (steer at the goal, DONE at ``stop_dist``) -> TURN_AWAY -> SIDESTEP -> PASS -> CRUISE.
-    CORNER spins in place when both sides are blocked. Before the first marker fix we drive straight.
+    CORNER spins in place when both sides are blocked. Before the first marker fix we stand still for up
+    to ``wait_anchor_s`` (start-up camera sweep), then drive straight along the start heading.
     """
     def __init__(self, hist_sub: ObjectDetectionSubscriber):
         super().__init__('agent')
@@ -32,6 +33,7 @@ class Agent(Node):
         self.sigma = 1
         self.clear_count = 0
         self.s_pass = 0.0
+        self.first_pose = None   # time of the first /field_pose (start of the wait for a fix)
 
         self.callback_dict = {
             State.CORNER: self.__corner,
@@ -81,6 +83,14 @@ class Agent(Node):
             return
 
         x, y, th = self.pose
+        if self.first_pose is None:
+            self.first_pose = now
+            if not self.anchored:
+                self.get_logger().info(f'not anchored: waiting up to {self.wait_anchor_s:.0f} s for a marker fix')
+        waited = (now - self.first_pose).nanoseconds / 1e9
+        if not self.anchored and not self.was_anchored and waited < self.wait_anchor_s:
+            self.publish_cmd(0.0, 0.0)   # stand still: sharp images for the start-up camera sweep
+            return
         if self.start_heading is None:
             self.start_heading = th
         if self.anchored != self.was_anchored:

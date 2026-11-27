@@ -47,6 +47,7 @@ DEFAULTS = {
     'near_dist': 1.5,
     'ramp': 1.0,
     'pose_max_age': 0.5,
+    'wait_anchor_s': 8.0,          # s; stand still this long at the start for the first marker fix (< 10 s rule)
     'k_theta': 1.5,
     'k_e': 1.0,
     'rate': 10.0,

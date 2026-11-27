@@ -59,6 +59,26 @@ DEFAULTS = {
     # Pan slew rate: commands are ramped in small steps at this rate instead of jumping, so the
     # servo does not whip/overshoot and frames are sharp when it arrives. <= 0: jump directly.
     "pan_rate_deg_s": 40.0,
+    # Start-up sweep ends early once this many different markers were seen (and they give a fix);
+    # the sweep visits the angles nearest-first from where the camera points (normally 0 = forward)
+    "calib_early_markers": 2,
+    "calib_min_frames": 3,        # ... each seen in at least this many frames (one frame can be an outlier)
+    # A triangulated fix is only accepted if EVERY marker agrees with it (distance and bearing,
+    # chi2 with distance_sigma_m / bearing_sigma_rad). Rejects e.g. a fix from two markers almost
+    # in line with the robot, where the circle intersection is ill-conditioned.
+    "fix_gate_chi2": 9.21,
+    "fix_window_s": 0.5,          # s; re-anchoring combines the last detections of ALL cameras this recent
+    # Pan-tilt aiming while anchored. "lock": aim at the best (closest, most frontal) marker(s) and
+    # keep the camera still while they stay near the image centre; move only when they leave the
+    # centre region (or are lost) for aim_hold_s. "best_view": optimal_pan_camera (re-aims 2x/s).
+    "aim_mode": "lock",
+    "aim_camera_topic": "/detected_markers_pt",  # detections of the pan-tilt camera (lock health)
+    "aim_max_dist_m": 2.65,       # m; markers up to here are preferred (measured: reliable at 45 deg)
+    "aim_max_incidence_deg": 45.0,  # deg; angle between the tag's normal and the line to the robot
+    "aim_sweet_deg": 20.0,        # deg; half-width of the image centre region the locked markers must stay in
+    "aim_hold_s": 0.8,            # s; a locked marker may be out of the centre / not detected this long
+    "aim_lookahead_s": 1.0,       # s; aim where the robot will be (driving), so the lock lasts longer
+    "aim_pan_limit_deg": 150.0,   # deg; |pan| limit of the aim commands
     "odom_topic": "/odom",
     "imu_topic": "/imu/data_raw",
     "calib_time": 3.0,        # s; gyroscope bias estimation
@@ -296,6 +316,102 @@ def optimal_pan_camera(pose, markers, current_pan=0.0, max_distance=4.0, fov_deg
     return float(np.clip(-angles[np.argmin(distances)], -3.14, 3.14))
 
 
+def rigid_fit(observations):
+    """Pose (x, y, heading) that best maps the measured marker points onto the map (2-D Kabsch).
+
+    observations: [((map_x, map_y), (dist, theta)), ...], 2 or more. Uses distance AND bearing,
+    so it is well conditioned also when the robot is (almost) in line with two markers.
+    """
+    if len(observations) < 2:
+        return None
+    measured = np.array([[d * np.cos(t), d * np.sin(t)] for _, (d, t) in observations])
+    mapped = np.array([m for m, _ in observations], dtype=float)
+    a, b = measured - measured.mean(0), mapped - mapped.mean(0)
+    heading = float(np.arctan2((a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum(), (a * b).sum()))
+    c, s = np.cos(heading), np.sin(heading)
+    x, y = mapped.mean(0) - np.array([[c, -s], [s, c]]) @ measured.mean(0)
+    return float(x), float(y), heading
+
+
+def fix_chi2(pose, observations, distance_sigma, bearing_sigma):
+    """Per marker chi2 of a pose against (map point, (dist, theta)) observations."""
+    x, y, heading = pose
+    out = []
+    for (mx, my), (dist, theta) in observations:
+        dx, dy = mx - x, my - y
+        e_d = (np.hypot(dx, dy) - dist) / distance_sigma
+        e_b = wrap_angle(np.arctan2(dy, dx) - heading - theta) / bearing_sigma
+        out.append(float(e_d ** 2 + e_b ** 2))
+    return out
+
+
+def lock_target(pose, markers, marker_normals, current_pan=0.0, max_dist=2.65, max_incidence_deg=45.0,
+                fallback_dist=4.0, fallback_incidence_deg=60.0, sweet_deg=20.0, pan_limit_deg=150.0,
+                oak_half_fov_deg=35.0):
+    """Pan (rad) that puts the best marker(s) in the image centre, and their keys; None if none.
+
+    A marker is a candidate when it is facing the robot: tier 1 = within max_dist and
+    max_incidence_deg (reliable for the pan-tilt), tier 2 = within the fallback limits.
+    Options: one marker in the centre, or two markers close enough in bearing to both fit in the
+    centre region (2 x sweet_deg). Best = lowest tier, then more markers, then closest (largest
+    distance of the option; markers the fixed OAK already sees count 0.3 m further), then the
+    smallest camera move. Pan convention as optimal_pan_camera: camera bearing = bearing + pan.
+    """
+    if pose is None:
+        return None
+    x, y, heading = pose
+    obs, spots = [], set()
+    for key, point in sorted(markers.items()):
+        point = np.asarray(point, dtype=float)
+        if tuple(point) in spots:
+            continue
+        spots.add(tuple(point))
+        delta = point - np.array([x, y])
+        dist = float(np.linalg.norm(delta))
+        if dist < 0.3:
+            continue
+        normal = (marker_normals or {}).get(key.rsplit(":", 1)[-1])
+        incidence = 0.0
+        if normal is not None:
+            cos_inc = float(np.dot(-delta, normal) / (dist * np.linalg.norm(normal)))
+            if cos_inc <= 0:
+                continue   # the tag faces away from the robot
+            incidence = float(np.degrees(np.arccos(min(1.0, cos_inc))))
+        if dist <= max_dist and incidence <= max_incidence_deg:
+            tier = 1
+        elif dist <= fallback_dist and incidence <= fallback_incidence_deg:
+            tier = 2
+        else:
+            continue
+        bearing = float(wrap_angle(np.arctan2(delta[1], delta[0]) - heading))
+        in_oak = abs(bearing) <= np.deg2rad(oak_half_fov_deg)
+        obs.append((key, bearing, dist, tier, in_oak))
+    if not obs:
+        return None
+
+    limit = np.deg2rad(pan_limit_deg)
+    sweet = np.deg2rad(sweet_deg)
+    options = [(o,) for o in obs]
+    options += [(a, b) for a, b in combinations(obs, 2)
+                if abs(wrap_angle(a[1] - b[1])) <= 2 * sweet * 0.9]
+    best = None
+    for option in options:
+        if len(option) == 1:
+            centre = option[0][1]
+        else:
+            centre = float(wrap_angle(option[0][1] + wrap_angle(option[1][1] - option[0][1]) / 2))
+        pan = float(wrap_angle(-centre))
+        if abs(pan) > limit:
+            continue
+        reach = max(o[2] for o in option) + (0.3 if all(o[4] for o in option) else 0.0)
+        cost = (max(o[3] for o in option), -len(option), reach, abs(pan - current_pan))
+        if best is None or cost < best[0]:
+            best = (cost, pan, [o[0] for o in option])
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
 class Localization(Node):
     def __init__(self):
         super().__init__("localization")
@@ -342,8 +458,17 @@ class Localization(Node):
         self.sweep_step_start = None
         self.sweep_samples = {}       # marker key -> [(x, y) in the odom frame]
         self.sweep_spots = {}         # physical spot -> marker key (both tag families on one box count once)
+        self.sweep_order = []         # pan angles (deg) of the current sweep, nearest-first
+        self.recent = {}              # topic -> (receive time, odo pose then, [detections]) for re-anchoring
+        # pan-tilt lock (aim_mode "lock")
+        self.lock_keys = None         # marker keys the camera is aimed at
+        self.lock_bad_since = None    # first time the lock looked bad (out of the centre / not seen)
+        self.aim_seen = {}            # marker spot (x, y) -> last time the pan-tilt camera detected it
+        self.v_odom = 0.0             # m/s, last wheel speed (lookahead)
+        self.w_gyro = 0.0             # rad/s, last bias-corrected yaw rate (lookahead)
         for topic in self.detection_topics:
-            self.create_subscription(DetectionArray, topic, self._marker_detection_callback, 10)
+            self.create_subscription(DetectionArray, topic,
+                                     lambda msg, t=topic: self._marker_detection_callback(msg, t), 10)
         self.create_subscription(Odometry, self.odom_topic, self._odom_callback, 10)
         self.create_subscription(Imu, self.imu_topic, self._imu_callback, 50)
         self.pose_publisher = self.create_publisher(PoseStamped, "/field_pose", 10)
@@ -367,9 +492,15 @@ class Localization(Node):
     def marker_key(detection):
         return f"{detection.family}:{detection.id}"
 
-    def _marker_detection_callback(self, msg):
+    def _marker_detection_callback(self, msg, topic=None):
         if self.state is None:
             return # odometry not calibrated yet
+        if topic == self.aim_camera_topic:   # what the pan-tilt camera sees (lock health)
+            now = self.now_seconds()
+            for d in msg.detections:   # keyed by the physical spot (both tag families on one box)
+                key = self.marker_key(d)
+                if key in self.markers:
+                    self.aim_seen[tuple(self.markers[key])] = now
 
         # unknown markers are discarded; the same physical spot (e.g. both tag
         # families mapped to one post) is used once, so it is not counted twice
@@ -398,6 +529,7 @@ class Localization(Node):
 
         if not detections:
             return
+        self.recent[topic] = (self.now_seconds(), self.odo.copy(), list(detections))
 
         # Start-up sweep: only collect; the anchor comes from all sightings at the end of the sweep
         if not self.sweep_done:
@@ -408,7 +540,7 @@ class Localization(Node):
         # frame), or when the filter has rejected every marker for several frames
         # (it is probably lost, e.g. the robot was picked up / slipped badly).
         if not self.anchored or self.rejects >= self.max_rejects:
-            fix = self._triangulate(detections)
+            fix = self._triangulate(self._window_detections(topic, detections))
             if fix is not None:
                 if self.anchored:
                     self.get_logger().warning(
@@ -436,25 +568,61 @@ class Localization(Node):
         else:
             self.rejects += 1
 
+    def _window_detections(self, topic, detections):
+        """This message's detections plus the other cameras' last ones (at most fix_window_s old),
+        moved to the present with the odometry: a fix needs 2 markers, often one per camera."""
+        now = self.now_seconds()
+        odo_now = self.odo.copy()
+        merged, spots = list(detections), {tuple(self.markers[self.marker_key(d)]) for d in detections}
+        for other, (t, odo_then, dets) in self.recent.items():
+            if other == topic or now - t > self.fix_window_s:
+                continue
+            for d in dets:
+                spot = tuple(self.markers[self.marker_key(d)])
+                if spot in spots:
+                    continue
+                spots.add(spot)
+                dist, theta = compensate_detection(d.dist, d.theta, odo_then, odo_now)
+                merged.append(SimpleNamespace(family=d.family, id=d.id, dist=dist, theta=theta))
+        return merged
+
     def _triangulate(self, detections):
-        """Best triangulated (x, y, heading) over all marker pairs, or None (needs 2+ markers)."""
+        """Best triangulated (x, y, heading) over all marker pairs, or None (needs 2+ markers).
+
+        Candidates per pair: the circle intersection and a rigid fit (distance + bearing); with 3+
+        markers also the rigid fit of all. The best one is accepted only if every marker agrees
+        with it (chi2 <= fix_gate_chi2), so an ill-conditioned pair cannot anchor a wrong pose."""
         best_pose = None
         best_score = float("inf")
+        obs = {id(d): (tuple(self.markers[self.marker_key(d)]), (d.dist, d.theta)) for d in detections}
 
+        candidates = []
         for pair in combinations(detections, 2):
             result = self.__triangulation_2p(pair)
-            if result is None:
-                continue
+            if result is not None:
+                candidate = self.__filter_candidates(*result, pair)
+                if candidate is not None:
+                    candidates.append(candidate)
+            candidates.append(rigid_fit([obs[id(d)] for d in pair]))
+        if len(detections) >= 3:
+            candidates.append(rigid_fit(list(obs.values())))
 
-            candidate = self.__filter_candidates(*result, pair)
+        for candidate in candidates:
             if candidate is None:
                 continue
-
             score = self._score(candidate, detections)
             if score < best_score:
                 best_score = score
                 best_pose = candidate
 
+        if best_pose is not None:
+            chi2 = fix_chi2(best_pose, list(obs.values()), self.distance_sigma_m, self.bearing_sigma_rad)
+            if max(chi2) > self.fix_gate_chi2:
+                self.get_logger().info(
+                    f"Fix rejected: markers disagree (chi2 {', '.join(f'{c:.0f}' for c in chi2)} > "
+                    f"{self.fix_gate_chi2:g}) for pose x={best_pose[0]:.2f}, y={best_pose[1]:.2f}.",
+                    throttle_duration_sec=2.0)
+                return None
         return best_pose
 
     def _anchor(self, fix):
@@ -565,6 +733,7 @@ class Localization(Node):
             dt = t - self.imu_msg_t
             if 0 < dt < 0.5:
                 dtheta = (gz - self.bias) * dt
+                self.w_gyro = gz - self.bias
                 self.state, self.P = ekf_predict_rotation(
                     self.state, self.P, dtheta, self.gyro_noise_sigma ** 2 * dt)
                 self.odo[2] = wrap_angle(self.odo[2] + dtheta)
@@ -580,6 +749,7 @@ class Localization(Node):
             dt = t - self.odom_msg_t
             if 0 < dt < 0.5:
                 ds = msg.twist.twist.linear.x * dt
+                self.v_odom = msg.twist.twist.linear.x
                 self.state, self.P = ekf_predict_translation(
                     self.state, self.P, ds,
                     (self.odom_noise_frac * ds) ** 2, self.pos_process_sigma ** 2 * dt)
@@ -644,14 +814,31 @@ class Localization(Node):
         if self.sweep_done:
             return
         if self.sweep_index is None:
+            # nearest-first from where the camera points: no long slew before the first look
+            left, at = [float(a) for a in self.calib_pan_deg], np.degrees(self.pan_cmd or 0.0)
+            self.sweep_order = []
+            while left:
+                nxt = min(left, key=lambda a: abs(a - at))
+                left.remove(nxt)
+                self.sweep_order.append(nxt)
+                at = nxt
             self.get_logger().info(
-                f"Camera calibration sweep: pan {list(self.calib_pan_deg)} deg, "
-                f"{self.calib_dwell_s:.1f} s each, slewing at {self.pan_rate_deg_s:.0f} deg/s.")
+                f"Camera calibration sweep: pan {self.sweep_order} deg, "
+                f"{self.calib_dwell_s:.1f} s each, slewing at {self.pan_rate_deg_s:.0f} deg/s; "
+                f"ends early with {self.calib_early_markers} markers.")
         elif now < self.pan_arrived + self.calib_dwell_s:
             return   # still slewing, or dwelling at the current angle
+        elif (self.calib_early_markers >= 2
+                and sum(len(v) >= self.calib_min_frames for v in self.sweep_samples.values())
+                >= self.calib_early_markers
+                and self._triangulate(sweep_detections(
+                    {k: v for k, v in self.sweep_samples.items() if len(v) >= self.calib_min_frames},
+                    self.state)) is not None):
+            self._finish_sweep()   # enough markers already: no need to look further
+            return
         self.sweep_index = 0 if self.sweep_index is None else self.sweep_index + 1
-        if self.sweep_index < len(self.calib_pan_deg):
-            self._send_camera(np.clip(np.deg2rad(self.calib_pan_deg[self.sweep_index]), -3.14, 3.14))
+        if self.sweep_index < len(self.sweep_order):
+            self._send_camera(np.clip(np.deg2rad(self.sweep_order[self.sweep_index]), -3.14, 3.14))
             self.sweep_step_start = now
             return
         self._finish_sweep()
@@ -719,6 +906,11 @@ class Localization(Node):
         if self.search_index is not None:
             self.search_index = None
             self.camera_last_update = float("-inf")
+        if self.aim_mode == "lock":
+            if now - self.camera_last_update >= 0.2:
+                self.camera_last_update = now
+                self._aim_lock(now)
+            return
         if now - self.camera_last_update < 0.5:
             return
         self.camera_last_update = now
@@ -736,6 +928,69 @@ class Localization(Node):
         if (self.camera_last_pan is not None and abs(pan - self.camera_last_pan) < np.deg2rad(5.0)):
             return
         self._send_camera(pan)
+
+    def _lock_health(self, now):
+        """None if the current lock is fine, else the reason it is not."""
+        if not self.lock_keys:
+            return "no lock"
+        pan = self.camera_last_pan if self.camera_last_pan is not None else 0.0
+        x, y, heading = self.pose
+        sweet = np.deg2rad(self.aim_sweet_deg)
+        grace = now - self.pan_arrived < self.calib_settle_s + self.aim_hold_s   # just arrived
+        seen = False
+        for key in self.lock_keys:
+            dx, dy = self.markers[key] - np.array([x, y])
+            if abs(wrap_angle(np.arctan2(dy, dx) - heading + pan)) > sweet:
+                return f"{key} left the image centre"
+            if np.hypot(dx, dy) > self.camera_max_distance_m:
+                return f"{key} too far"
+            seen = seen or now - self.aim_seen.get(tuple(self.markers[key]), float("-inf")) <= self.aim_hold_s
+        if not (seen or grace):
+            return "locked markers not detected"
+        return None
+
+    def _aim_lock(self, now):
+        """Sweet-spot lock: keep the camera still while the locked markers stay near the image
+        centre and are detected; re-aim only after they were out / lost for aim_hold_s."""
+        if self.pan_arrived == float("inf"):
+            return   # still slewing
+        reason = self._lock_health(now)
+        if reason is None:
+            self.lock_bad_since = None
+        else:
+            if self.lock_keys and reason != "no lock":
+                if self.lock_bad_since is None:
+                    self.lock_bad_since = now
+                if now - self.lock_bad_since < self.aim_hold_s:
+                    return   # wait: detections often come back within a few frames
+        x, y, heading = self.pose
+        t = self.aim_lookahead_s
+        h_mid = heading + self.w_gyro * t / 2
+        future = (x + self.v_odom * t * np.cos(h_mid), y + self.v_odom * t * np.sin(h_mid),
+                  heading + self.w_gyro * t)
+        current = self.camera_last_pan if self.camera_last_pan is not None else 0.0
+        target = lock_target(
+            future, self.markers, MARKER_NORMALS, current_pan=current,
+            max_dist=self.aim_max_dist_m, max_incidence_deg=self.aim_max_incidence_deg,
+            fallback_dist=self.camera_max_distance_m, sweet_deg=self.aim_sweet_deg,
+            pan_limit_deg=self.aim_pan_limit_deg)
+        if target is None:
+            return
+        pan, keys = target
+        if reason is None:
+            # the lock is fine: only switch to a clearly better (reliable, closer) target
+            if set(keys) == set(self.lock_keys):
+                return
+            def worst(ks):
+                return max(float(np.hypot(*(self.markers[k] - np.array(future[:2])))) for k in ks)
+            if worst(keys) > 0.75 * worst(self.lock_keys) or worst(keys) > self.aim_max_dist_m:
+                return
+            reason = "closer markers"
+        self.lock_keys, self.lock_bad_since = keys, None
+        if abs(pan - current) > np.deg2rad(5.0):
+            self._send_camera(pan)
+            self.get_logger().info(
+                f"Pan-tilt lock on {', '.join(keys)} at pan {np.degrees(pan):+.0f} deg ({reason}).")
 
     def _tick(self):
         if self.pose is None: return

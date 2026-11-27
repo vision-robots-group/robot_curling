@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Mac side of a curling run (the setup of the first successful runs: pan-tilt camera FIXED).
+# Mac side of a curling run. Default: pan-tilt ON (start-up sweep + sweet-spot lock, aim_mode lock);
+# --no-pan = the setup of the first successful runs (pan-tilt fixed forward, no sweep).
 # The rover runs only its drivers; everything else runs here. Ctrl-C stops all (agent first,
 # then a zero /cmd_vel so the rover halts).
 #
 #   ON THE ROVER first (each ONCE): bringup_lidar.launch.py, camera.launch.py, oak_d_lite.launch.py
+#   (pan-tilt: tools/patch_rover_jsp.sh must have been run on the rover once, else the camera never moves)
 #
 #   1. markers        marker_detection_pkg two_cameras.launch.py (2 detectors + fusion)
 #   2. viewer         tools/live_rerun.py --show all (Rerun window)
 #   3. lidar_hist     object_detection_pkg detector (/obj_detect)
-#   4. localization   control_localization_pkg localization, camera_auto:=false (pan-tilt fixed)
+#   4. localization   control_localization_pkg localization (moves the pan-tilt; --no-pan: fixed)
 #   5. bag            ros2 bag record (optional, --bag)
 #   6. agent          obstacle_avoidance_pkg avoidance, started after you press Enter
 #                     (and only when you want: the script first waits for an anchored /field_pose)
@@ -17,8 +19,8 @@
 #   tools/run_mac.sh --goal goal_corner_left              # v_max 0.3 (as tested)
 #   tools/run_mac.sh --goal penalty_mark --vmax 0.5 --bag
 #   tools/run_mac.sh --no-agent                            # everything except driving (localization check)
-#   tools/run_mac.sh --pan                                 # let localization move the pan-tilt (camera_auto)
-# Options: --goal NAME  --vmax V  --no-agent  --no-viewer  --bag  --pan  --yes (no Enter before the agent)
+#   tools/run_mac.sh --no-pan                              # pan-tilt fixed forward (camera_auto + sweep off)
+# Options: --goal NAME  --vmax V  --no-agent  --no-viewer  --bag  --no-pan  --yes (no Enter before the agent)
 #          --anchor-timeout S (default 30)
 # Logs (and the bag): logs/run_<timestamp>/
 
@@ -34,7 +36,7 @@ VMAX="0.3"
 RUN_AGENT=1
 RUN_VIEWER=1
 RECORD=0
-PAN=0
+PAN=1
 ASK=1
 ANCHOR_TIMEOUT=30
 
@@ -45,6 +47,7 @@ while [ $# -gt 0 ]; do
         --no-agent) RUN_AGENT=0 ;;
         --no-viewer) RUN_VIEWER=0 ;;
         --bag)      RECORD=1 ;;
+        --no-pan)   PAN=0 ;;
         --pan)      PAN=1 ;;
         --yes)      ASK=0 ;;
         --anchor-timeout) shift; ANCHOR_TIMEOUT="${1:-30}" ;;
@@ -161,7 +164,8 @@ fi
 start lidar_hist ros2 run object_detection_pkg detector --ros-args --params-file "$CONFIG"
 echo "[run_mac] keep the rover STILL: gyro calibration (${CALIB_WAIT}s)"
 start localization ros2 run control_localization_pkg localization --ros-args --params-file "$CONFIG" \
-    -p "camera_auto:=$([ $PAN = 1 ] && echo true || echo false)"
+    -p "camera_auto:=$([ $PAN = 1 ] && echo true || echo false)" \
+    -p "calib_sweep:=$([ $PAN = 1 ] && echo true || echo false)"
 if [ "$RECORD" = 1 ]; then
     start bag ros2 bag record -o "$LOGDIR/bag" \
         /scan /odom /imu/data_raw /cmd_vel /tf /tf_static /ugv/joint_states /ugv/pt_cmd \

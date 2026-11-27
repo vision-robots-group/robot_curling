@@ -70,6 +70,13 @@ localization:
     calib_settle_s: 0.5       # s; ignore detections right after the camera arrives (servo + detector lag)
     calib_dwell_s: 1.5        # s; time at each pan angle after arriving (settle included)
     pan_rate_deg_s: 40.0      # deg/s; pan slews at this rate (slower = sharper frames, no overshoot); <= 0 jumps
+    calib_early_markers: 2    # the sweep ends as soon as this many markers were seen (nearest angles first)
+    aim_mode: lock            # lock: sweet-spot lock on the closest frontal markers | best_view: optimal_pan_camera
+    aim_max_dist_m: 2.65      # m; preferred markers: this close ...
+    aim_max_incidence_deg: 45.0  # ... and seen at most this far from straight on (pan-tilt reliable)
+    aim_sweet_deg: 20.0       # deg; locked markers must stay within this of the image centre
+    aim_hold_s: 0.8           # s; out of the centre / not detected this long -> re-aim (no jitter)
+    aim_lookahead_s: 1.0      # s; aim where the robot will be
     
     odom_topic: /odom
     imu_topic: /imu/data_raw
@@ -123,3 +130,4 @@ agent:
     goal_slow_dist: 0.8       # m; drive at v_slow closer than this
     goal_ignore_radius: 0.35  # m; lidar points this close to the goal are the duck, not an obstacle
     pose_max_age: 0.5         # s; stop the rover if /field_pose is older
+    wait_anchor_s: 8.0        # s; stand still at the start for the first marker fix (stop rule: < 10 s)
