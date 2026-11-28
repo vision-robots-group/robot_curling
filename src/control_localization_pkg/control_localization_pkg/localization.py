@@ -332,8 +332,10 @@ class Localization(Node):
         if not self.anchored or self.rejects >= self.max_rejects:
             fix = self._triangulate(detections)
             keep_heading = False
-            if fix is None and self.single_marker_fix:
-                # one marker: position from the current (gyro) heading; nearest marker is most accurate
+            if fix is None and self.single_marker_fix and not self.anchored:
+                # first fix only: position from the start (gyro) heading; nearest marker is most accurate.
+                # Not for re-anchoring: after 5 rejected frames one marker is not trusted enough to
+                # teleport the pose (a single bad bearing threw it off the field).
                 fix = self._single_marker_fix(min(detections, key=lambda d: d.dist))
                 keep_heading = True
             if fix is not None:
