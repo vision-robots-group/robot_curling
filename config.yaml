@@ -95,12 +95,12 @@ detection_node:
 agent:
   ros__parameters:
     # avoidance (from robot_vision_obstacle_avoidance)
-    safe_distance: 0.7      # m; obstacle closer in front -> avoid (was 0.5: hit other rovers)
+    safe_distance: 0.5      # m; obstacle closer in front -> avoid (was 0.5: hit other rovers)
     half_width: 0.2         # m
     fov_deg: 30.0           # front cone half-width
     side_start_deg: 10.0
     side_limit_deg: 45.0
-    v_max: 0.5              # m/s
+    v_max: 0.2              # m/s
     v_slow: 0.2             # m/s
     v_turn: 0.1             # m/s, 0 = turn in place
     omega_max: 0.5          # rad/s
