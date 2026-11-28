@@ -13,7 +13,7 @@ class Agent(Node):
     CRUISE (steer at the goal, DONE at ``stop_dist``) -> TURN_AWAY -> SIDESTEP -> PASS -> CRUISE.
     CORNER spins in place when both sides are blocked. Before the first marker fix we drive straight.
     ALIGN turns in place when the goal heading error is large (CRUISE <-> ALIGN, with hysteresis).
-    BLOCKED stands still when the front is blocked by an obstacle sitting on the goal area.
+    An obstacle on the goal area is avoided like any other (slower), then the goal is reached from a free side.
     """
     def __init__(self, hist_sub: ObjectDetectionSubscriber):
         super().__init__('agent')
@@ -43,7 +43,6 @@ class Agent(Node):
             State.SIDESTEP: self.__clear_front,
             State.PASS: self.__drive_by_obstacle,
             State.ALIGN: self.__align,
-            State.BLOCKED: self.__blocked,
             State.DONE: self.__done,
         }
 
@@ -105,12 +104,9 @@ class Agent(Node):
         front_blocked = any(self.__in_front(d, a) for d, a in self.hist if abs(a) <= self.fov)
         prev = self.state
 
-        if front_blocked and self.state not in (State.CORNER, State.TURN_AWAY, State.DONE,
-                                                State.ALIGN, State.BLOCKED):
-            if self.goal_occupied:
-                # going around makes no sense: the obstacle sits on the goal -> stop and wait
-                self.state, self.clear_count = State.BLOCKED, 0
-            elif self.state == State.CRUISE:
+        if front_blocked and self.state not in (State.CORNER, State.TURN_AWAY, State.DONE, State.ALIGN):
+            # also when the goal is occupied: go around the obstacle and reach the goal from a free side
+            if self.state == State.CRUISE:
                 self.origin, self.angle = (x, y), self.bearing
                 self.sigma = self.__pick_side(0.0)
                 self.state = State.TURN_AWAY
@@ -120,12 +116,13 @@ class Agent(Node):
         s, e = self.__errors(x, y) if self.origin is not None else (0.0, 0.0)
         v, w = self.callback_dict[self.state](th, s, e, front_blocked)
 
-        # Hard stop on the RAW lidar (goal points not dropped: a duck or an obstacle on the goal
-        # counts too). Turning in place stays allowed; no forward motion into anything.
-        if v > 0 and any(self.__in_front(d, a, self.estop_dist) for d, a in hist if math.isfinite(d)):
-            if self.anchored and self.dist < self.goal_slow_dist:
-                self.state, v, w = State.DONE, 0.0, 0.0   # something at the goal: this is as close as we go
-                self.get_logger().warning('Object right in front near the goal: stopping (DONE)')
+        # Hard stop on the RAW lidar (goal points not dropped: the duck counts too).
+        # Turning in place stays allowed; no forward motion into anything.
+        close = [(d, a) for d, a in hist if math.isfinite(d) and self.__in_front(d, a, self.estop_dist)]
+        if v > 0 and close:
+            if self.anchored and any(self.__near_goal(d, a, x, y, th) for d, a in close):
+                self.state, v, w = State.DONE, 0.0, 0.0   # the duck itself is right in front: arrived
+                self.get_logger().warning('Duck right in front: stopping (DONE)')
             else:
                 v = 0.0
                 self.get_logger().warning('Emergency stop: object right in front', throttle_duration_sec=1.0)
@@ -134,14 +131,13 @@ class Agent(Node):
             self.get_logger().info(f'{prev.name} -> {self.state.name}')
         self.publish_cmd(v, max(-self.omega_max, min(self.omega_max, w)))
 
+    def __near_goal(self, d, a, x, y, th):
+        """True if the lidar point lies within goal_ignore_radius of the goal (= the duck)."""
+        px, py = x + d * math.cos(th + a), y + d * math.sin(th + a)
+        return math.hypot(px - self.goal[0], py - self.goal[1]) < self.goal_ignore_radius
+
     def __drop_goal(self, hist, x, y, th):
-        keep = []
-        for d, a in hist:
-            if math.isfinite(d):
-                px, py = x + d * math.cos(th + a), y + d * math.sin(th + a)
-                if math.hypot(px - self.goal[0], py - self.goal[1]) < self.goal_ignore_radius: continue
-            keep.append((d, a))
-        return keep
+        return [(d, a) for d, a in hist if not (math.isfinite(d) and self.__near_goal(d, a, x, y, th))]
 
     def __goal_occupied(self, hist, x, y, th):
         """True if an obstacle point (duck already dropped) lies within goal_occupied_radius of the goal."""
@@ -209,12 +205,6 @@ class Agent(Node):
             return 0.0, 0.0
         w = self.k_theta * err
         return 0.0, math.copysign(max(abs(w), self.omega_min), w)   # v = 0: turn in place
-
-    def __blocked(self, th, s, e, front_blocked):
-        self.get_logger().warning('Goal occupied by an obstacle: waiting', throttle_duration_sec=2.0)
-        self.clear_count = 0 if (front_blocked and self.goal_occupied) else self.clear_count + 1
-        if self.clear_count >= self.clear_ticks: self.state = State.CRUISE
-        return 0.0, 0.0
 
     def __turn_away(self, th, s, e, front_blocked):
         if not self.__side_clear(1) and not self.__side_clear(-1):

@@ -8,7 +8,6 @@ class State(Enum):
     PASS = auto()
     CORNER = auto()
     ALIGN = auto()      # turn in place towards the goal
-    BLOCKED = auto()    # goal area occupied and front blocked: stand still until it clears
     DONE = auto()
 
 def wrap(a):
@@ -56,7 +55,7 @@ DEFAULTS = {
     'align_enter_deg': 35.0,       # heading error above this -> stop and turn in place
     'align_exit_deg': 8.0,         # back to CRUISE below this (hysteresis)
     'omega_min': 0.25,             # rad/s; slowest turn-in-place command that still rotates the rover
-    # occupied goal (BLOCKED)
+    # occupied goal: drive slower near it
     'goal_occupied_radius': 0.6,   # m; obstacle points this close to the goal (but not the duck) = goal occupied
     'estop_dist': 0.35,            # m from the lidar; anything (duck included) closer in front -> no forward motion
 }
