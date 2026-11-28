@@ -120,9 +120,12 @@ class Agent(Node):
         # Turning in place stays allowed; no forward motion into anything.
         close = [(d, a) for d, a in hist if math.isfinite(d) and self.__in_front(d, a, self.estop_dist)]
         if v > 0 and close:
-            if self.anchored and any(self.__near_goal(d, a, x, y, th) for d, a in close):
-                self.state, v, w = State.DONE, 0.0, 0.0   # the duck itself is right in front: arrived
-                self.get_logger().warning('Duck right in front: stopping (DONE)')
+            # the duck itself right in front AND the rover really at the goal (an obstacle next to
+            # the duck can fall inside goal_ignore_radius: without the distance check it ended the run 0.7 m out)
+            if (self.anchored and self.dist <= self.estop_dist + self.stop_dist
+                    and any(self.__near_goal(d, a, x, y, th) for d, a in close)):
+                self.state, v, w = State.DONE, 0.0, 0.0
+                self.get_logger().warning(f'Duck right in front ({self.dist:.2f} m from goal): stopping (DONE)')
             else:
                 v = 0.0
                 self.get_logger().warning('Emergency stop: object right in front', throttle_duration_sec=1.0)
