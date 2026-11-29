@@ -13,9 +13,10 @@
 #   tools/launch_all.sh --no-agent         # everything except the agent (safe check of /field_pose)
 #   tools/launch_all.sh --no-hw            # skip bringup + cameras (already running elsewhere)
 #   tools/launch_all.sh --goal goal_corner_left
+#   tools/launch_all.sh --record           # also record a rosbag (all topics except raw images)
 #
 # Keep the rover still until the log says "odometry started" (gyro calibration).
-# Logs: logs/launch_<timestamp>/<name>.log
+# Logs: logs/launch_<timestamp>/<name>.log   Bag: logs/launch_<timestamp>/bag/
 
 set -u
 
@@ -27,13 +28,17 @@ CALIB_WAIT="${CALIB_WAIT:-6}"      # s to wait for the gyro calibration before t
 RUN_HW=1
 RUN_AGENT=1
 GOAL=""
+RECORD=0
+# raw (uncompressed) image topics are huge over Wi-Fi/disk; their /compressed versions are kept
+RECORD_EXCLUDE="${RECORD_EXCLUDE:-(image_raw|image_rect|marker_bb_image[a-z_]*)(/theora|/compressedDepth)?$}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-agent) RUN_AGENT=0 ;;
         --no-hw)    RUN_HW=0 ;;
         --goal)     shift; GOAL="${1:-}" ;;
-        -h|--help)  sed -n '2,19p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        --record)   RECORD=1 ;;
+        -h|--help)  sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
@@ -82,7 +87,9 @@ stop_all() {
     # stop the agent first so the rover halts before its inputs disappear
     for ((i=${#PIDS[@]}-1; i>=0; i--)); do
         kill -INT -- "-${PIDS[$i]}" 2>/dev/null
-        for _ in {1..20}; do
+        local tries=20
+        [ "${NAMES[$i]}" = bag ] && tries=100   # rosbag needs time to write its metadata
+        for ((t=0; t<tries; t++)); do
             kill -0 -- "-${PIDS[$i]}" 2>/dev/null || break
             sleep 0.1
         done
@@ -93,6 +100,11 @@ stop_all() {
 }
 trap stop_all EXIT
 trap 'exit 130' INT TERM HUP
+
+# started first so it is stopped last and catches the whole run
+if [ "$RECORD" = 1 ]; then
+    start bag ros2 bag record -a -x "$RECORD_EXCLUDE" -o "$LOGDIR/bag"
+fi
 
 if [ "$RUN_HW" = 1 ]; then
     start bringup ros2 launch ugv_bringup bringup_lidar.launch.py
