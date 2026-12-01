@@ -3,11 +3,11 @@
 Runs the team's own DetectionNode.make_histogram and fill_small_gaps (object_detection_pkg) on
 each /scan, so the viewer knows which bins were MERGED (gap filled) and every gap between two
 near objects, measured twice:
-  bins   = what fill_small_gaps checks: distance between the centres of the two edge bins
-           (5 deg bins: up to one bin width wider than the real gap)
+  bins   = what fill_small_gaps checks: distance between the edges of the two edge bins that face
+           the gap (never wider than the real gap)
   points = the real gap in the lidar points: closest pair of points of the two objects
-A gap is merged when bins <= robot_width (0.265 m). An OPEN gap whose points gap is narrower than
-the robot + a margin is the dangerous case: the agent may try to drive through.
+A gap is merged when bins <= robot_width + gap_margin (0.265 + 0.10 m). An OPEN gap whose points gap
+is narrower than the robot + a margin is the dangerous case: the agent may try to drive through.
 Pure numpy + the team module; no ROS, no Rerun here.
 """
 import math
@@ -32,7 +32,10 @@ def team(params):
         fov=math.radians(float(params.get('hist_fov_deg', 120.0)) / 2),
         bin_width=math.radians(float(params.get('bin_width_deg', 5.0))),
         is_depth=False, safe_distance=safe,
-        danger_zone=safe * float(params.get('danger_zone_factor', 1.2)), robot_width=ROBOT_WIDTH)
+        danger_zone=safe * float(params.get('danger_zone_factor', 1.2)), robot_width=ROBOT_WIDTH,
+        gap_margin=float(params.get('gap_margin', 0.10)),
+        obstacle_inflation=float(params.get('obstacle_inflation', 0.0)))
+    shim.inflate_reading = lambda v, c, d, a, r: DetectionNode.inflate_reading(shim, v, c, d, a, r)
     shim.point = lambda d, a: DetectionNode.point(shim, d, a)
     return shim
 
@@ -70,6 +73,7 @@ def analyse(shim, dist, ang):
     gaps = []
     for left, right in zip(objects, objects[1:]):
         (dl, al), (dr, ar) = raw[left[-1]], raw[right[0]]
+        al, ar = al + half, ar - half           # the bin edges facing the gap (as fill_small_gaps)
         pl = np.array([dl * math.cos(al), dl * math.sin(al)])
         pr = np.array([dr * math.cos(ar), dr * math.sin(ar)])
         bins_gap = float(np.hypot(*(pr - pl)))
@@ -80,7 +84,7 @@ def analyse(shim, dist, ang):
             points_gap, ends = float(dd[k]), (a_pts[k[0]], b_pts[k[1]])
         else:
             points_gap, ends = bins_gap, (pl, pr)
-        if bins_gap <= shim.robot_width:
+        if bins_gap <= shim.robot_width + shim.gap_margin:
             verdict = 'merged'
         elif points_gap < ROBOT_WIDTH + PASS_MARGIN:
             verdict = 'too narrow'      # open for the agent, but the robot does not really fit

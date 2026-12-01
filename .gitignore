@@ -6,3 +6,8 @@ log/
 .pyc
 __pycache__
 logs/
+sim/generated/
+
+# sounds: generated WAVs and your own song file (never commit the song)
+tools/sound/wav/
+tools/sound/song.*

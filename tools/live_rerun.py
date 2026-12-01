@@ -22,7 +22,7 @@ Panels (choose with --show, default "curling" = field,top,cameras):
             two near objects with its width (bins = what the gap filling checks, points = the real
             gap in the lidar points) and verdict merged / OPEN / TOO NARROW (open, but < robot +
             10 cm); thin lines = the agent's zones (front corridor, front cone, side sectors).
-            The same histogram is drawn on the robot in the field view (field/robot/hist).
+            (Only in the top view; the field view stays readable.) A legend panel explains every colour.
   cameras   the images WITH boxes from the detectors (/marker_bb_image, /marker_bb_image_oak);
             with --raw: the plain compressed camera images instead (no detector needed)
   plots     distance and angle of every marker per camera, and the robot pose, over time
@@ -69,7 +69,9 @@ from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from rcl_interfaces.msg import Log
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, JointState, LaserScan
+from std_msgs.msg import String
 from std_msgs.msg import Float32MultiArray
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -106,16 +108,20 @@ POSE_STALE_S = 1.0           # the robot turns grey when /field_pose is older th
 
 # Same values as localization.py / obstacle_avoidance utils.py
 TARGETS = {
-    'penalty_mark': (3.168, 0.000),
-    'goal_corner_right': (3.880, 1.100),
-    'goal_corner_left': (3.880, -1.080),
-    'penalty_corner_right': (2.838, 1.980),
-    'penalty_corner_left': (2.858, -1.963),
+    'penalty_mark': (3.180, 0.000),
+    'goal_corner_right': (3.880, 1.090),
+    'goal_corner_left': (3.880, -1.110),
+    'penalty_corner_right': (2.840, 2.015),
+    'penalty_corner_left': (2.840, -1.985),
 }
 
 # The robot: drawn the same in the top view and on the field
 ROBOT_HALF = (0.13, 0.10, 0.05)
-ROBOT_COLOUR = {'ok': (120, 120, 120), 'odom': (255, 140, 0), 'lost': (70, 70, 70)}
+ROBOT_COLOUR = {'ok': (120, 120, 120), 'odom': (255, 140, 0), 'lost': (70, 70, 70),
+                # localization mode (/localization/status): what the pose is made of right now
+                'TRIANGULATION': (40, 200, 80), 'ONE_MARKER': (240, 200, 40), 'ODOM_ONLY': (230, 70, 60)}
+MODE_TEXT = {'TRIANGULATION': 'TRIANGULATION (2+ markers)', 'ONE_MARKER': 'ONE MARKER',
+             'ODOM_ONLY': 'ODOMETRY ONLY', 'NOT_ANCHORED': 'NOT ANCHORED'}
 RING_RADII = (1, 2, 3, 4, 5)
 
 COLOURS = dict(box=(24, 24, 24), box_seen=(40, 210, 80), box_edge=(110, 110, 110), paper=(240, 240, 240),
@@ -123,6 +129,51 @@ COLOURS = dict(box=(24, 24, 24), box_seen=(40, 210, 80), box_edge=(110, 110, 110
                lidar=(230, 60, 60), cmd=(255, 0, 255), goal_frame=(20, 20, 20), goal_net=(55, 55, 55),
                fix=(0, 220, 220), uncertainty=(255, 235, 60))
 FIX_MIN_MARKERS = 2          # the viewer's own pose from the markers needs at least this many
+
+LEGEND = """**Field view** (3D, follows the robot)
+
+| | |
+|---|---|
+| robot box + yellow arrow | the robot where **localization** puts it. Colour = what the pose is made of now: **green** = 2+ markers (triangulation) + odometry, **yellow** = 1 marker + odometry, **red** = odometry only, orange = not anchored yet, dark = pose lost (grey = old localization without status). '+ lidar' in the status = marker distances confirmed by the lidar |
+| white see-through box | Gazebo only: where the robot **really** is |
+| cyan box / cyan dots | pose from the markers alone (independent check) |
+| yellow ellipse | localization uncertainty (2σ); grows when no marker is seen |
+| blue line | path driven (localization) |
+| yellow line + "x.xx m" | straight line to the target, distance |
+| magenta arrow | speed command (/cmd_vel): length = 2 s of driving |
+| blue / orange wedge | pan-tilt / OAK camera view on the ground |
+| blue / orange rays | marker measurements of the pan-tilt / OAK (end on the tag when all is right) |
+| red dots | lidar points |
+| black box, **green box** | marker box; green = a camera sees it now (label: pt / oak) |
+| yellow circles | the 5 targets; the duck = the active one |
+| cyan dot "spot" | target occupied: the parking spot the agent drives to |
+
+**Parking map** (tab next to this legend; field frame around the target, +x right, +y up; from the agent)
+
+| | |
+|---|---|
+| red dots | lidar points the agent remembers near the target (20 s; removed when the scan sees through them) |
+| orange circles | another rover as the agent sees it: its body (25x23 cm) can be anywhere in the circle; our footprint never goes in |
+| green dots | places the rover fits (no red dot within the clearance) **and** the scan sees right now |
+| blue-grey dots | the rover would fit, but the scan cannot see there (hidden behind something): never chosen |
+| yellow dot + ring | target; dark ring = search radius (1 m), faint ring = the spot is decided only inside 1.5 m |
+| cyan dot + ring | chosen spot; ring = the clearance it needs (0.32 m) |
+| cyan line 1, 2, 3 … | earlier spots: how the chosen point changed while the map grew |
+| grey dots "banned" | spots it could not reach (blocked in front): skipped 20 s |
+| white box + arrow | the robot |
+
+**Top view** (robot frame, forward = up, rings every 1 m)
+
+| | |
+|---|---|
+| red dots | lidar points |
+| coloured wedges | the lidar **histogram** the agent drives with (one wedge per 5° bin): **red** < 1.0 m, **orange** < 1.2 m, **magenta** = gap filled (two objects merged: too narrow to pass), pale green = far, grey stub = no reading |
+| white outline | the histogram's nearest distances |
+| gap lines | **MERGED** magenta (agent treats it as wall), **OPEN** green (agent may drive through), **TOO NARROW** red (open but the robot does not fit: dangerous) |
+| white rectangle | the agent's front corridor (obstacle inside = avoid) |
+| blue arcs | side sectors checked while passing |
+| blue / orange dots | markers seen by the pan-tilt / OAK (#id distance angle) |
+"""
 
 
 def quaternion_to_matrix(q):
@@ -223,6 +274,12 @@ def blueprint(show):
     if 'cameras' in show:
         middle += [rrb.Spatial2DView(origin='cameras/pantilt', name='pan-tilt camera'),
                    rrb.Spatial2DView(origin='cameras/oak', name='OAK camera')]
+    if 'field' in show or 'top' in show:
+        legend = rrb.TextDocumentView(origin='legend', name='legend: what the colours mean')
+        if 'field' in show:   # what the parking logic knows around the target (agent /agent/park_map)
+            middle.append(rrb.Tabs(rrb.Spatial2DView(origin='park', name='parking map'), legend, active_tab=0))
+        else:
+            middle.append(legend)
     if 'plots' in show:
         right += [rrb.TimeSeriesView(origin='plots/dist', name='distance [m]'),
                   rrb.TimeSeriesView(origin='plots/theta', name='angle [deg]')]
@@ -232,7 +289,7 @@ def blueprint(show):
     if 'field' in show:      # fixed, readable status text on top of the field view
         left.insert(0, rrb.TextDocumentView(origin='status', name='status'))
     left_shares = ([0.9] if 'field' in show else []) + ([3] if 'field' in show else []) + ([2] if 'top' in show else [])
-    for views, share, rows in ((left, 3 if 'field' in show else 2, left_shares), (middle, 2, [1, 1]),
+    for views, share, rows in ((left, 3 if 'field' in show else 2, left_shares), (middle, 2, [1, 1, 1.3]),
                                (right, 1.5, [1, 1, 1])):
         if views:
             columns.append(views[0] if len(views) == 1 else rrb.Vertical(*views, row_shares=rows[:len(views)]))
@@ -246,9 +303,11 @@ def blueprint(show):
 
 
 class LiveRerun(Node):
-    def __init__(self, show, raw: bool, max_fps: float, config: dict):
+    def __init__(self, show, raw: bool, max_fps: float, config: dict, sim: bool = False):
         super().__init__('live_rerun_viewer')
         self.show, self.cfg = show, config
+        self.sim = sim
+        self.truth = None            # Gazebo only (--sim): (time, x, y, heading) from /sim/ground_truth
         self.field_on = 'field' in show
         self.min_dt = 1.0 / max_fps if max_fps > 0 else 0.0
         self.last_image = {}
@@ -260,6 +319,8 @@ class LiveRerun(Node):
         self.marker_seen = {}        # source -> (time, DetectionArray)
         self.cleared = set()         # sources whose markers were removed because they went stale
         self.pose = None             # localization: (time, x, y, heading, frame_id) from /field_pose
+        self.loc_status = None       # (time, mode, text) from /localization/status
+        self.park_hist = []          # parking spots chosen so far (this run), for the parking map
         self.fix = None              # the viewer's own pose from the markers: (time, x, y, heading, fit, n)
         self.robot = None            # the robot drawn on the field (= /field_pose): (time, x, y, heading)
         self.trail = collections.deque(maxlen=3000)          # localization path (line)
@@ -303,13 +364,20 @@ class LiveRerun(Node):
             self.get_logger().warning('robot_interfaces not found: run `robot_mode` first (markers not shown)')
         if self.field_on:
             self.create_subscription(PoseStamped, '/field_pose', self.on_pose, 10)
+            self.create_subscription(String, '/localization/status', self.on_loc_status, 10)
+            self.create_subscription(String, '/agent/park_map', self.on_park_map, 10)
             # EKF uncertainty (localization publishes the same pose with its covariance)
             self.create_subscription(PoseWithCovarianceStamped, '/field_pose_cov', self.on_pose_cov, 10)
             # gimbal: commands from localization (2 joints) vs joint_state_publisher (all joints, zeros)
             self.create_subscription(JointState, '/ugv/joint_states', self.on_joint_states, qos_profile_sensor_data)
             self.create_subscription(JointState, '/ugv/pt_cmd', self.on_pt_cmd, 10)
             self.create_subscription(Twist, '/cmd_vel', self.on_cmd, 10)
-            for topic, name in CAMERA_INFO_TOPICS.items():
+            info_topics = dict(CAMERA_INFO_TOPICS)
+            if sim:   # Gazebo publishes the pan-tilt camera on /pt/...
+                info_topics = {('/pt/camera_info' if n == 'pantilt' else t): n for t, n in CAMERA_INFO_TOPICS.items()}
+                self.create_subscription(Odometry, '/sim/ground_truth', self.on_truth, 10)
+                log_robot('field/truth', colour=[255, 255, 255, 90], static=True)
+            for topic, name in info_topics.items():
                 self.create_subscription(CameraInfo, topic, lambda m, n=name: self.on_camera_info(n, m),
                                          qos_profile_sensor_data)
         self.create_timer(0.2, self.update)          # 5 Hz: stale data, marker colours, FOV, trail
@@ -321,6 +389,8 @@ class LiveRerun(Node):
             self.log_agent_guides('top/agent', static=True)
         if self.field_on:
             self.log_field_scene()
+        if self.field_on or 'top' in show:
+            rr.log('legend', rr.TextDocument(LEGEND, media_type=rr.MediaType.MARKDOWN), static=True)
         self.get_logger().info(f'streaming to Rerun ({", ".join(sorted(show))}); Ctrl+C to stop')
 
     # ---- helpers ----------------------------------------------------------------------------
@@ -399,13 +469,17 @@ class LiveRerun(Node):
                    for tx, ty in TARGETS.values()]
         rr.log('field/targets', rr.LineStrips3D(circles, colors=[COLOURS['target']], radii=0.008,
                                                 labels=list(TARGETS), show_labels=False), static=True)
+        self.log_duck()
+
+    def log_duck(self):
+        """The duck on the active target (the agent's goal: config / --target, then its 'Goal:' log line)."""
         gx, gy = self.cfg['goal']
         centres, halves, colours, yaw = fm.duck(gx, gy)
         rr.log('field/duck', rr.Ellipsoids3D(centers=centres, half_sizes=halves, colors=colours, fill_mode='solid',
                                              rotation_axis_angles=[rr.RotationAxisAngle(axis=[0, 0, 1], radians=yaw)]
                                              * len(centres)), static=True)
         rr.log('field/duck/label', rr.Points3D([[gx, gy, 0.12]], radii=0.001, colors=[COLOURS['target']],
-                                               labels=[f'duck: {self.cfg["goal_name"]}'], show_labels=True),
+                                               labels=[f'target: {self.cfg["goal_name"]}'], show_labels=True),
                static=True)
 
     def log_marker_boxes(self, seen):
@@ -476,7 +550,7 @@ class LiveRerun(Node):
         g_mid = [((g['ends'][0][0] + g['ends'][1][0]) / 2, (g['ends'][0][1] + g['ends'][1][1]) / 2, 0.05) for g in gaps]
         g_txt = [f"gap {g['points']:.2f} m (bins {g['bins']:.2f}): {g['verdict'].upper()}" for g in gaps]
         self.set_now()
-        paths = (['top/hist'] if 'top' in self.show else []) + (['field/robot/hist'] if self.field_on and self.robot else [])
+        paths = ['top/hist'] if 'top' in self.show else []      # only in the top view (rings), not on the field
         for path in paths:
             rr.log(f'{path}/bins', rr.Mesh3D(vertex_positions=v, vertex_colors=c, triangle_indices=t))
             rr.log(f'{path}/outline', rr.LineStrips3D(strips, colors=[(255, 255, 255)], radii=0.006))
@@ -491,9 +565,28 @@ class LiveRerun(Node):
     def on_log(self, msg: Log):
         """Agent state changes and localization events from /rosout (for the status panel)."""
         text = msg.msg
+        if msg.name == 'agent' and text.startswith('Goal: ('):
+            # a new agent started: follow its target (one viewer for many runs)
+            try:
+                gx, gy = (float(v) for v in text[len('Goal: ('):text.index(')')].split(','))
+            except ValueError:
+                gx = gy = None
+            if gx is not None and (gx, gy) != tuple(self.cfg['goal']):
+                name = next((n for n, xy in TARGETS.items() if math.hypot(xy[0] - gx, xy[1] - gy) < 0.01), f'({gx:.2f}, {gy:.2f})')
+                self.cfg['goal_name'], self.cfg['goal'] = name, (gx, gy)
+                if self.field_on:
+                    self.log_duck()
+            self.trail.clear()             # a new run: old trail and parking map away
+            rr.log('field/trail', rr.Clear(recursive=True))
+            self.park_hist = []
+            for path in ('park', 'field/park_spot'):
+                rr.log(path, rr.Clear(recursive=True))
+            self.agent_state = None
+            self.events.append((self.now_s(), f'agent started: target {self.cfg["goal_name"]}'))
+            return
         if msg.name == 'agent':
-            if ' -> ' in text:
-                self.agent_state = (self.now_s(), text.split(' -> ')[-1].strip())
+            if '-> ' in text:          # also '-> DONE: ...' (nothing before the arrow)
+                self.agent_state = (self.now_s(), text.split('-> ')[-1].strip())
                 self.events.append((self.now_s(), f'agent {text}'))
             elif 'waiting' in text or 'Shutting down' in text:
                 self.events.append((self.now_s(), f'agent: {text}'))
@@ -552,6 +645,72 @@ class LiveRerun(Node):
             else:
                 rr.log(path, rr.Clear(recursive=False))
 
+    def on_park_map(self, msg: String):
+        """Parking map from the agent (2 Hz): drawn in the 'parking map' view (2-D, +y up) and the spot
+        on the field."""
+        try:
+            m = json.loads(msg.data)
+        except ValueError:
+            return
+        self.set_now()
+        P = lambda pts: [[float(a), -float(b)] for a, b in pts]          # field (x, y) -> view (+y up)
+
+        def circle(cx, cy, r, n=72):
+            return [[cx + r * math.cos(2 * math.pi * k / n), -(cy + r * math.sin(2 * math.pi * k / n))]
+                    for k in range(n + 1)]
+        tx, ty = m['target']
+        rr.log('park/area', rr.LineStrips2D([circle(tx, ty, m['radius']), circle(tx, ty, m['decide'])],
+                                            colors=[[90, 90, 90], [55, 55, 55]], radii=[0.006, 0.004]))
+        for name, colour, radius in (('occupied', [230, 60, 60], 0.022), ('free', [60, 200, 90], 0.014),
+                                     ('hidden', [90, 110, 150], 0.014)):
+            key = {'occupied': 'occ'}.get(name, name)
+            if m.get(key):
+                rr.log(f'park/{name}', rr.Points2D(P(m[key]), colors=[colour], radii=radius))
+            else:
+                rr.log(f'park/{name}', rr.Clear(recursive=False))
+        if m.get('obstacles'):   # one disc per other rover (its hidden 25x23 cm body)
+            rr.log('park/rovers', rr.LineStrips2D([circle(cx, cy, r) for cx, cy, r in m['obstacles']],
+                                                  colors=[[255, 140, 0]], radii=0.006))
+        else:
+            rr.log('park/rovers', rr.Clear(recursive=False))
+        spot = m.get('spot')
+        dist = f'{math.hypot(spot[0] - tx, spot[1] - ty) * 100:.0f} cm' if spot else 'free'
+        rr.log('park/target', rr.Points2D([[tx, -ty]], colors=[[255, 220, 0]], radii=0.04,
+                                          labels=[f"target ({dist}; {m.get('state', '')})"], show_labels=True))
+        if spot:
+            if not self.park_hist or math.hypot(spot[0] - self.park_hist[-1][0], spot[1] - self.park_hist[-1][1]) > 0.02:
+                self.park_hist.append(tuple(spot))
+            rr.log('park/spot', rr.Points2D([[spot[0], -spot[1]]], colors=[[0, 220, 220]], radii=0.045,
+                                            labels=[f'spot {len(self.park_hist)}: {dist}'], show_labels=True))
+            rr.log('park/spot_need', rr.LineStrips2D([circle(spot[0], spot[1], m['need'])],
+                                                     colors=[[0, 160, 160]], radii=0.004))
+            rr.log('field/park_spot', rr.Points3D([[spot[0], spot[1], 0.02]], colors=[[0, 220, 220]], radii=0.05,
+                                                  labels=['spot'], show_labels=True))
+        else:
+            for path in ('park/spot', 'park/spot_need', 'field/park_spot'):
+                rr.log(path, rr.Clear(recursive=False))
+        if len(self.park_hist) > 1:
+            rr.log('park/history', rr.LineStrips2D([P(self.park_hist)], colors=[[0, 140, 140]], radii=0.006))
+            rr.log('park/history_n', rr.Points2D(P(self.park_hist[:-1]), colors=[[0, 140, 140]], radii=0.02,
+                                                 labels=[str(k + 1) for k in range(len(self.park_hist) - 1)],
+                                                 show_labels=True))
+        if m.get('banned'):
+            rr.log('park/banned', rr.Points2D(P(m['banned']), colors=[[150, 150, 150]], radii=0.035,
+                                              labels=['banned'] * len(m['banned']), show_labels=True))
+        else:
+            rr.log('park/banned', rr.Clear(recursive=False))
+        rx, ry, rh = m['robot']
+        c, s_ = math.cos(rh), math.sin(rh)
+        corners = [(0.125, 0.13), (0.125, -0.13), (-0.125, -0.13), (-0.125, 0.13), (0.125, 0.13)]
+        rr.log('park/robot', rr.LineStrips2D([[[rx + a * c - b * s_, -(ry + a * s_ + b * c)] for a, b in corners]],
+                                             colors=[[235, 235, 235]], radii=0.006))
+        rr.log('park/robot_heading', rr.Arrows2D(origins=[[rx, -ry]], vectors=[[0.25 * c, -0.25 * s_]],
+                                                 colors=[[255, 255, 0]], radii=0.008))
+
+    def on_loc_status(self, msg: String):
+        mode, _, text = msg.data.partition(' ')
+        self.loc_status = (self.now_s(), mode, text)
+
     def on_pose(self, msg: PoseStamped):
         """The robot on the field = OUR localization (/field_pose), nothing else."""
         q = msg.pose.orientation
@@ -565,6 +724,19 @@ class LiveRerun(Node):
         if 'plots' in self.show:
             self.log_pose_plots('localization', x, y, heading)
         self.set_robot(x, y, heading)
+
+    def on_truth(self, msg: Odometry):
+        """Gazebo only: where the rover REALLY is (white ghost robot)."""
+        q = msg.pose.pose.orientation
+        heading = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        x, y = msg.pose.pose.position.x, msg.pose.pose.position.y
+        now = self.now_s()
+        if self.truth is not None and now - self.truth[0] < 0.1:
+            return
+        self.truth = (now, x, y, heading)
+        self.set_now()
+        rr.log('field/truth', rr.Transform3D(translation=[x, y, 0.0],
+                                             rotation=rr.RotationAxisAngle(axis=[0, 0, 1], angle=heading)))
 
     def on_fused_for_fix(self, msg):
         """Independent reference, NOT used for the robot: the pose the markers of this single
@@ -655,7 +827,9 @@ class LiveRerun(Node):
             elif frame != 'map':
                 state = ('**NOT ANCHORED** (frame `odom`: position from the start point, NOT the field; '
                          f'the first fix needs {FIX_MIN_MARKERS} known markers, both cameras together; '
-                         'the start-up sweep turns the pan-tilt to find them)')
+                         'the start-up look turns the pan-tilt only if nothing is in front)')
+            elif self.loc_status is not None and now - self.loc_status[0] < 2.0:
+                state = f'**{MODE_TEXT.get(self.loc_status[1], self.loc_status[1])}**: {self.loc_status[2]}'
             elif self.last_fixable is not None and now - self.last_fixable <= 1.0:
                 state = '**TRACKING** (EKF: odometry + markers)'
             else:
@@ -667,6 +841,16 @@ class LiveRerun(Node):
             gx, gy = self.cfg['goal']
             lines.append(f'**Localization:** {state}  ·  x {x:+.2f} m · y {y:+.2f} m · heading {math.degrees(h):+.0f}°'
                          f'  ·  goal `{self.cfg["goal_name"]}` {math.hypot(gx - x, gy - y):.2f} m')
+        # 1b. simulation: the truth and the localization error
+        if self.truth is not None:
+            _, tx, ty, th = self.truth
+            gx, gy = self.cfg['goal']
+            err = ''
+            if self.pose is not None and self.pose[4] == 'map':
+                err = (f'  ·  **localization error {math.hypot(self.pose[1] - tx, self.pose[2] - ty) * 100:.0f} cm, '
+                       f'{math.degrees(math.atan2(math.sin(self.pose[3] - th), math.cos(self.pose[3] - th))):+.1f}°**')
+            lines.append(f'**Gazebo truth (white ghost):** x {tx:+.2f} · y {ty:+.2f} · {math.degrees(th):+.0f}°{err}'
+                         f'  ·  true distance to the goal **{math.hypot(gx - tx, gy - ty) * 100:.0f} cm**')
         # 2. independent reference from the markers
         if self.fix is not None:
             ft, fx, fy, fh, fit, n = self.fix
@@ -747,6 +931,8 @@ class LiveRerun(Node):
             return
         t, x, y, heading = self.robot
         state = 'lost' if now - t > POSE_STALE_S else ('odom' if self.pose[4] != 'map' else 'ok')
+        if state == 'ok' and self.loc_status is not None and now - self.loc_status[0] < 2.0:
+            state = self.loc_status[1] if self.loc_status[1] in ROBOT_COLOUR else state
         if state != self.robot_state:
             self.robot_state = state
             log_robot('field/robot', colour=ROBOT_COLOUR[state])
@@ -795,6 +981,7 @@ def main():
     p.add_argument('--max-fps', type=float, default=10.0, help='max images per second per camera (default 10)')
     p.add_argument('--save', metavar='FILE.rrd', help='record to a file instead of opening the viewer')
     p.add_argument('--memory-limit', default='2GB', help="viewer memory limit (old data is dropped), default 2GB")
+    p.add_argument('--sim', action='store_true', help='Gazebo (sim/gazebo.sh): true pose as a white ghost + errors')
     args, ros_args = p.parse_known_args()
 
     presets = {'curling': 'field,top,cameras', 'markers': 'top,cameras,plots', 'all': 'field,top,cameras,plots'}
@@ -815,7 +1002,7 @@ def main():
         rr.send_blueprint(blueprint(show), make_active=True, make_default=True)
 
     rclpy.init(args=ros_args)
-    node = LiveRerun(show, raw=args.raw, max_fps=args.max_fps, config=config)
+    node = LiveRerun(show, raw=args.raw, max_fps=args.max_fps, config=config, sim=args.sim)
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

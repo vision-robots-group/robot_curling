@@ -19,13 +19,13 @@ import numpy as np
 
 # line centres (xmin, xmax, ymin, ymax): outer edge of each line = tag face of the boxes beside it
 # (localization.py FIELD_BOUNDS, minus half the 5 cm line). -x end mirrored from +x (no box there).
-FIELD_LINES = (-4.487, 4.487, -2.887, 2.994)
+FIELD_LINES = (-4.5, 4.5, -3.0, 3.0)
 CARPET_HALF = (5.2, 3.7)         # + 0.7 m border strip
 LINE_W = 0.05
 CIRCLE_R = 0.75
 PENALTY_AREA = (1.65, 2.0)       # depth from the goal line, half width
 GOAL_AREA = (0.6, 1.1)
-PENALTY_MARK_X = FIELD_LINES[1] - 1.3
+PENALTY_MARK_X = FIELD_LINES[1] - 1.32   # 3.18 m (tape 30 Nov: 1.32 m from tag 5)
 SPOT_R = 0.05                    # penalty mark / centre spot: 100 mm
 
 BARRIER_LENGTH = 0.985

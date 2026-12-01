@@ -66,6 +66,7 @@ class MarkerFusion(Node):
     def fuse(self, now: float) -> DetectionArray:
         """Merge the fresh lists. Returns the fused DetectionArray."""
         per_marker = {}   # (family, id) -> list of (topic, x, y, weight)
+        yaws = {}         # (family, id) -> list of (yaw, weight): the tag's facing, robot frame
         for topic, (stamp, msg) in self.latest.items():
             if now - stamp > self.max_age_s:
                 continue
@@ -73,6 +74,8 @@ class MarkerFusion(Node):
                 x, y = d.dist * math.cos(d.theta), d.dist * math.sin(d.theta)
                 w = self.weights.get(topic, 1.0) / max(d.dist, 0.1) ** 2
                 per_marker.setdefault((d.family, d.id), []).append((topic, x, y, w))
+                if math.isfinite(d.yaw):
+                    yaws.setdefault((d.family, d.id), []).append((d.yaw, w))
 
         fused = DetectionArray()
         fresh = [msg for stamp, msg in self.latest.values() if now - stamp <= self.max_age_s]
@@ -99,6 +102,9 @@ class MarkerFusion(Node):
             detection.family = family
             detection.dist = math.hypot(x, y)
             detection.theta = math.atan2(y, x)
+            ys = yaws.get((family, marker_id))
+            detection.yaw = (math.atan2(sum(w * math.sin(a) for a, w in ys), sum(w * math.cos(a) for a, w in ys))
+                             if ys else float("nan"))
             fused.detections.append(detection)
         return fused
 

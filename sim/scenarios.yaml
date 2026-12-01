@@ -1,0 +1,112 @@
+# Gazebo test scenarios for sim/run_tests.py (field frame: (0, 0) centre spot, +x = target goal, y left).
+#   start:     [x, y, heading_deg]   heading 0 = facing the target goal
+#   goal:      penalty_mark | goal_corner_right | goal_corner_left | penalty_corner_right | penalty_corner_left
+#   obstacles: other rovers, [x, y, heading_deg] (rover 0.25 m long x 0.255 m wide). Max 6 (sim/gazebo.sh --obstacles N)
+# Targets: penalty_mark (3.168, 0), goal_corner_right (3.880, 1.100), goal_corner_left (3.880, -1.080),
+#          penalty_corner_right (2.838, 1.980), penalty_corner_left (2.858, -1.963)
+# Marker box 0 stands at (-0.75, 0): on the straight line to the penalty mark.
+scenarios:
+  # ---- free field ------------------------------------------------------------------------
+  - name: free_penalty
+    start: [-3.8, 0.5, 0]
+    goal: penalty_mark
+  - name: free_goal_corner_left
+    start: [-3.9, -2.0, 30]
+    goal: goal_corner_left
+  - name: free_goal_corner_right
+    start: [-4.0, 2.2, -20]
+    goal: goal_corner_right
+  - name: facing_away
+    start: [-3.6, 1.0, 180]
+    goal: penalty_corner_right
+  - name: facing_wall_corner
+    start: [-4.2, -2.6, -90]
+    goal: penalty_corner_left
+
+  # ---- blocked ---------------------------------------------------------------------------
+  - name: single_midfield
+    start: [-3.8, -1.0, 10]
+    goal: penalty_corner_left
+    obstacles: [[0.0, -1.45, 30]]
+  - name: narrow_gap_front          # the real run: 2 rovers in front of the target, 0.26 m between them (robot 0.255)
+    start: [-3.8, 0.2, 0]
+    goal: penalty_mark
+    obstacles: [[2.45, 0.2575, 0], [2.45, -0.2575, 0]]
+  - name: wide_gap                  # 0.45 m between the rovers: passable
+    start: [-3.7, 0.8, 0]
+    goal: penalty_corner_right
+    obstacles: [[1.5, 1.05, 0], [1.5, 1.755, 0]]
+  - name: wall_of_three             # 0.10 m gaps: must go around
+    start: [-3.8, 0.3, 0]
+    goal: penalty_mark
+    obstacles: [[1.2, -0.355, 0], [1.2, 0.0, 0], [1.2, 0.355, 0]]
+  - name: guarded_goal_corner       # 2 rovers 0.55 m in front of the target, 0.245 m gap
+    start: [-3.8, 1.5, 0]
+    goal: goal_corner_right
+    obstacles: [[3.3, 0.85, 0], [3.3, 1.35, 0]]
+  - name: rover_next_to_target
+    start: [-3.8, -1.5, 0]
+    goal: penalty_corner_left
+    obstacles: [[2.3, -1.85, 90]]
+  - name: crowded
+    start: [-3.9, 0.0, 0]
+    goal: penalty_mark
+    obstacles: [[-1.5, 0.8, 45], [0.5, -0.5, -30], [1.8, 0.4, 90], [2.5, -1.0, 0]]
+
+  # ---- target occupied: park at the closest free spot -------------------------------------
+  - name: occupied_target           # a rover stands ON the penalty mark
+    start: [-3.8, 0.3, 0]
+    goal: penalty_mark
+    obstacles: [[3.168, 0.0, 0]]
+  - name: occupied_crowd            # one rover on the penalty corner, two around it
+    start: [-3.8, 1.2, 0]
+    goal: penalty_corner_right
+    obstacles: [[2.838, 1.98, 90], [2.45, 1.80, 0], [3.25, 2.10, 30]]
+  - name: occupied_boxed            # goal corner: on it, beside it and in front of it (free: goal side, field edge)
+    start: [-3.9, -1.5, 0]
+    goal: goal_corner_left
+    obstacles: [[3.88, -1.08, 0], [3.88, -0.70, 0], [3.50, -1.08, 90]]
+
+  # ---- start where the start-up sweep finds no marker pair -----------------------------------
+  - name: lost_from_penalty_mark    # previous run ended on the penalty mark: only marker 5 is usable
+    start: [3.168, 0.0, 0]
+    goal: penalty_corner_left
+  - name: lost_in_corner            # facing the barrier in the far corner: no tag faces the rover
+    start: [4.2, -2.5, -45]
+    goal: penalty_mark
+  - name: lost_near_goal            # 0.5 m in front of marker 5, every other tag ~3.9 m away: single-marker anchor
+    start: [4.0, 0.0, 0]
+    goal: penalty_corner_right
+  - name: two_rovers_at_target      # field 28 Nov: two rovers side by side on/next to the penalty mark
+    start: [-2.4, 0.0, 0]
+    goal: penalty_mark
+    obstacles: [[3.20, 0.12, 0], [3.25, -0.30, 0]]
+
+  - name: test_case_1            # placed by hand in Gazebo (29 Nov 12:23)
+    start: [-3.84, 0.01, 0]        # where your run started (saved: [3.44, -0.20, -157] = where it ended)
+    goal: penalty_mark
+    obstacles: [[2.96, -0.30, -31], [2.89, 0.07, 0]]
+
+  - name: test_case_2            # placed by hand in Gazebo (29 Nov 12:33)
+    start: [-3.82, -0.04, 0]       # where your run started (saved: [3.25, -1.70, -137] = where it ended)
+    goal: penalty_corner_left
+    obstacles: [[2.65, -1.73, -34], [2.84, -2.03, 0], [2.59, -2.22, 33]]
+
+  - name: test_case_3            # placed by hand in Gazebo (29 Nov 12:46)
+    start: [-3.11, -0.02, 0]       # where your run started (saved: [3.03, -2.17, 68] = where it ended)
+    goal: penalty_corner_left
+    obstacles: [[2.65, -1.73, -34], [3.09, -1.71, 0], [2.59, -2.22, 33]]
+
+  - name: field_ring_3              # field 29 Nov (photo): 3 rovers ~0.4 m around the penalty mark, the gap on our side
+    start: [-2.4, 0.0, 0]
+    goal: penalty_mark
+    obstacles: [[3.17, 0.42, 0], [3.58, 0.0, 90], [3.17, -0.42, 0]]
+
+  - name: field_gap_2               # field 29 Nov (before/after photo): target in front of the gap between 2 rovers
+    start: [-2.4, 0.0, 0]
+    goal: penalty_mark
+    obstacles: [[3.45, 0.24, 180], [3.45, -0.24, 180]]
+  - name: field_two_right       # field 30 Nov 15:48 (bag): two rovers beside the goal corner right; ours ended 11 cm off
+    start: [-2.4, 0.0, 0]
+    goal: goal_corner_right
+    obstacles: [[3.62, 1.17, -10], [3.80, 1.41, -45]]

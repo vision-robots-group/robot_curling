@@ -17,6 +17,12 @@ class DetectionNode(Node):
         self.safe_distance = self.positive_param('safe_distance', safe_distance)
         self.danger_zone = self.safe_distance * self.positive_param('danger_zone_factor', danger_zone_factor) # margin to look for objects a bit further as well since robot is moving
         self.robot_width = 0.255 + 0.01# 255mm + 0.01 margin
+        # a gap must be wider than robot_width + gap_margin to stay open (lidar noise, steering error)
+        self.gap_margin = float(self.declare_parameter('gap_margin', 0.10).value)
+        # other rovers: the lidar plane passes over their chassis and hits only their lidar / camera mast
+        # (bags: 1-11 cm wide fragments of a 25 cm rover). Every reading is grown to a disc of this
+        # radius, so the hidden body counts as an obstacle. 0 = raw readings.
+        self.obstacle_inflation = float(self.declare_parameter('obstacle_inflation', 0.0).value)
         # tghe depth cam reports forward depth; lidar reports radial dist
         self.is_depth = isinstance(sensors, DepthCameraSubscriber)
         self.publisher = self.create_publisher( Float32MultiArray, 'obj_detect', 10 )
@@ -59,7 +65,8 @@ class DetectionNode(Node):
 
             # norm angles to [-pi, pi].
             a = math.atan2(math.sin(a), math.cos(a))
-            if abs(a) > self.fov:
+            inflate = getattr(self, 'obstacle_inflation', 0.0)
+            if abs(a) > self.fov + (math.pi / 6 if inflate > 0 else 0.0):
                 continue
             # the depth cam provides forward depth Z but we want to publish radial distance r
             if self.is_depth:
@@ -68,6 +75,10 @@ class DetectionNode(Node):
                 d /= cosine
                 if not math.isfinite(d): continue
 
+            if inflate > 0:
+                self.inflate_reading(values, centers, d, a, inflate)
+                continue
+
             index = min( int((a + self.fov) / self.bin_width), count - 1)
 
             # nearest reading in each angular bin
@@ -75,6 +86,20 @@ class DetectionNode(Node):
                 values[index] = float(d)
 
         return list(zip(values, centers))
+
+    def inflate_reading(self, values, centers, d, a, r):
+        """Reading (d, a) as a disc of radius r: every bin whose ray meets the disc gets the distance
+        along the ray to the disc's edge (if nearer than what it has)."""
+        half = math.asin(min(1.0, r / d)) if d > r else math.pi / 2
+        i0 = max(0, int((a - half + self.fov) / self.bin_width))
+        i1 = min(len(values) - 1, int((a + half + self.fov) / self.bin_width))
+        for i in range(i0, i1 + 1):
+            off = max(-half, min(half, centers[i] - a))        # the bin's closest ray into the disc
+            lateral = d * math.sin(off)
+            along = d * math.cos(off) - math.sqrt(max(0.0, r * r - lateral * lateral))
+            along = max(along, 0.01)
+            if not math.isfinite(values[i]) or along < values[i]:
+                values[i] = along
 
     def point(self, distance, angle):
         return (
@@ -106,12 +131,14 @@ class DetectionNode(Node):
             left_distance, left_angle = front[left_index]
             right_distance, right_angle = front[right_index]
 
-            left_x, left_y = self.point(left_distance, left_angle)
-            right_x, right_y = self.point(right_distance, right_angle)
+            # the objects end somewhere INSIDE their edge bins: measure from the bin edges facing the
+            # gap (bin centres made a 5 deg bin up to ~9 cm wider at 1 m), and the robot needs a margin
+            left_x, left_y = self.point(left_distance, left_angle + self.bin_width / 2)
+            right_x, right_y = self.point(right_distance, right_angle - self.bin_width / 2)
 
             gap = math.hypot(right_x - left_x, right_y - left_y) # dist btw 2 objs
 
-            if gap <= self.robot_width: # we check if the gap btw obj is enough for the robot to pass or not
+            if gap <= self.robot_width + self.gap_margin: # too narrow for the robot (+ margin): one object
                 distance = min(left_distance, right_distance)
 
                 for index in range(left_index + 1, right_index):

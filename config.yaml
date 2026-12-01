@@ -1,16 +1,19 @@
 marker_detector:
   ros__parameters:
     calibration: true    # true: /image_rect; false: /image_raw
-    marker_size_m: 0.1402  # size in meters of detected marker square (excluding surrounding paper)
+    marker_size_m: 0.144   # m; detected marker square (0.1402 was 3 % too small: both cameras vs lidar, bags 29 Nov)
     preprocessing: true    # tuned AprilTag detector settings (see __detector)
     bb_show: true          # true: publish /marker_bb_image with bounding boxes
     bb_colour: true        # true: boxes on the colour image; false: grey
-    use_compressed: false  # pan-tilt: raw /image_rect (no JPEG artefacts on small/far tags; more Wi-Fi)
+    use_compressed: true   # pan-tilt: JPEG. Raw (false) = ~25 MB/s over Wi-Fi: floods it, the rover's odom/IMU arrive late (field 28 Nov)
     use_tf: true           # true: camera -> base_link from TF; false: hand-written pan-tilt geometry
     detections_topic: /detected_markers_pt   # localization reads the per-camera topics
     motion_gate: true      # drop pan-tilt frames while the servo may still be moving
     settle_s: 0.25         # s; fixed settle + latency after a pan/tilt command
     servo_speed_rad_s: 3.0 # rad/s; |step| / speed is added to settle_s
+    bearing_offset_deg: 7.3 # deg; the pan-tilt camera is mounted turned (joint fit: 6.6 at 14:30, 8.2 at 15:45)
+    focal_scale: 0.935      # true / camera_info focal length (joint fit of 7 bags: 0.93-0.94)
+    stamp_fix: true         # the pan-tilt image stamps are 0.3-0.8 s too early: measure + correct (markers.log says how much)
 
 # Only used by launch/two_cameras.launch.py (both cameras + fusion)
 marker_detector_oak:
@@ -20,12 +23,15 @@ marker_detector_oak:
     detections_topic: /detected_markers_oak
     bb_image_topic: /marker_bb_image_oak
     calibration: false     # undistort on the Mac with the OAK's own factory calibration (K, D)
-    marker_size_m: 0.1402  # keep equal to marker_detector
+    marker_size_m: 0.144   # keep equal to marker_detector
     preprocessing: true
     bb_show: true
     bb_colour: true
     use_compressed: true
     use_tf: true           # required for the OAK (the pan-tilt geometry does not apply)
+    bearing_offset_deg: 0.2 # deg; joint fit (-0.1 at 14:30, +0.5 at 15:45)
+    focal_scale: 1.088      # true / camera_info focal length (joint fit: 1.085-1.093; distances were 10 % short, angles 8 % wide)
+    stamp_fix: false        # the OAK stamps are right (within 0.06 s)
 
 marker_fusion:
   ros__parameters:
@@ -39,57 +45,95 @@ localization:
   ros__parameters:
     detection_topics: [/detected_markers_pt, /detected_markers_oak]  # per camera, each frame used once
     latency_buffer_s: 1.0   # s; odometry history to move a detection to its capture time
-    search_after_s: 2.0     # s; no accepted marker this long -> pan-tilt search pattern
+    search_after_s: 8.0     # s; no accepted marker this long -> blind pan-tilt search (before: aimed from the odometry pose)
+    # Tag positions: tape 30 Nov (1-2 6.033 m, 3-4 6.04 m, #0 3.08 m from the #1 line / 2.964 from the #2 line: it is
+    # 5.5 cm off centre) + joint fit of 9 bags (fit cost: old map 2761, salvatore-edits 2569, this 2188).
     marker_map: >
       {
-      "tag36h11:0": [-0.751,  0.000],
-      "tag36h11:1": [-1.529, -2.912],
-      "tag36h11:2": [-1.514,  3.019],
-      "tag36h11:3": [ 1.528, -2.912],
-      "tag36h11:4": [ 1.514,  3.019],
-      "tag36h11:5": [ 4.512,  0.000],
+      "tag36h11:0": [-0.735,  0.055],
+      "tag36h11:1": [-1.545, -3.017],
+      "tag36h11:2": [-1.555,  3.017],
+      "tag36h11:3": [ 1.520, -3.020],
+      "tag36h11:4": [ 1.500,  3.020],
+      "tag36h11:5": [ 4.500,  0.000],
 
-      "tagStandard41h12:0": [-0.751,  0.000],
-      "tagStandard41h12:1": [-1.529, -2.912],
-      "tagStandard41h12:2": [-1.514,  3.019],
-      "tagStandard41h12:3": [ 1.528, -2.912],
-      "tagStandard41h12:4": [ 1.514,  3.019],
-      "tagStandard41h12:5": [ 4.512,  0.000]
+      "tagStandard41h12:0": [-0.735,  0.055],
+      "tagStandard41h12:1": [-1.545, -3.017],
+      "tagStandard41h12:2": [-1.555,  3.017],
+      "tagStandard41h12:3": [ 1.520, -3.020],
+      "tagStandard41h12:4": [ 1.500,  3.020],
+      "tagStandard41h12:5": [ 4.500,  0.000]
       }
     min_bearing_sin: 0.05   # [0, 1]; reject nearly collinear bearing geometry
-    distance_sigma_m: 0.15  # > 0; expected distance error, metres
-    bearing_sigma_rad: 0.10 # > 0; expected bearing error, radians
+    distance_sigma_m: 0.08  # > 0; expected distance error, metres (was 0.15: before focal_scale)
+    bearing_sigma_rad: 0.035 # > 0; expected bearing error (2 deg; was 0.10: let 17 deg errors through the gate)
     command_timeout_s: 0.5  # > 0; stop extrapolating an old velocity command
     camera_auto: true
     camera_max_distance_m: 4.0 # > 0; experimentally verified usable detection range
     camera_fov_deg: 120.0     # (0, 180); usable horizontal FOV, allowing for tag edges
     camera_tilt_deg: 0.0      # approximately [-30, 90]; fixed vertical tilt
     camera_cmd_topic: /ugv/pt_cmd # merged into /ugv/joint_states by joint_state_publisher (source_list)
-    calib_sweep: true         # start-up pan sweep to find the start pose from every marker around
+    calib_sweep: true         # start-up look: pan 0 first; stops with 2 markers or 1 close marker, else turns on
     calib_pan_deg: [-144.0, -72.0, 0.0, 72.0, 144.0]  # floats only; 72 deg steps < camera_fov_deg = overlap
     calib_settle_s: 0.5       # s; ignore detections right after the camera arrives (servo + detector lag)
     calib_dwell_s: 1.5        # s; time at each pan angle after arriving (settle included)
     pan_rate_deg_s: 40.0      # deg/s; pan slews at this rate (slower = sharper frames, no overshoot); <= 0 jumps
     calib_early_markers: 2    # the sweep ends as soon as this many markers were seen (nearest angles first)
-    aim_mode: lock            # lock: sweet-spot lock on the closest frontal markers | best_view: optimal_pan_camera
-    aim_max_dist_m: 2.65      # m; preferred markers: this close ...
-    aim_max_incidence_deg: 45.0  # ... and seen at most this far from straight on (pan-tilt reliable)
-    aim_sweet_deg: 20.0       # deg; locked markers must stay within this of the image centre
-    aim_hold_s: 0.8           # s; out of the centre / not detected this long -> re-aim (no jitter)
-    aim_lookahead_s: 1.0      # s; aim where the robot will be
-    
+    single_anchor: true       # no marker pair: first pose from ONE close marker + the direction its tag faces
+    single_max_dist_m: 2.5    # m; ... only this close (the tag orientation is reliable)
+    single_min_frames: 6
+    single_yaw_spread_deg: 6.0
+    single_heading_sigma_deg: 6.0
+    single_far_dist_m: 3.5    # m; a whole start-up look found nothing better: one marker this far is accepted
+    # start_pose / use_start_pose: set by tools/run_mac.sh --start X,Y,HEADING (only used if no marker at all)
+    # pan-tilt aiming (plan_view): from the pose, aim where both cameras together see 3 markers, 2 in the
+    # pan-tilt, the closest ones; then STAY there; move only if the view shows nothing (aim_hold_s) or a
+    # clearly better one exists (aim_switch_gain) after aim_min_hold_s. Log: "Pan-tilt -> ... deg for ..."
+    aim_period_s: 0.25
+    aim_min_hold_s: 2.5       # s
+    aim_switch_gain: 3.0      # ~ one marker 3 m closer, or a 2nd marker in the pan-tilt
+    aim_hold_s: 1.0           # s; no marker in the current view this long -> re-aim
+    aim_min_move_deg: 8.0     # deg; smaller corrections are skipped (no blur for nothing)
+    aim_max_dist_m: 4.0       # m; closer markers are preferred anyway (value - distance)
+    aim_max_incidence_deg: 65.0   # deg; was 55: case 2 (sim) missed markers #5 (62 deg) and #3 (57 deg) it could have used
+    pt_half_fov_deg: 45.0     # deg; usable half image of the pan-tilt
+    oak_half_fov_deg: 32.0    # deg; usable half image of the OAK
+    oak_max_dist_m: 5.0
+    aim_lookahead_s: 0.5
+    aim_skip_after_s: 2.0     # s; a marker in view the pan-tilt does not detect this long ...
+    aim_skip_s: 4.0           # s; ... is left out this long
+    # lidar distance check: the tag boxes (0.30 m) are in the lidar plane. Log: "Lidar vs camera ..."
+    lidar_check: true
+    lidar_x: 0.04             # m; lidar in front of base_link (URDF)
+    lidar_yaw_deg: 91.2       # deg; scan angle 0 = robot +90 deg (URDF) + 1.2 (sharpest lidar map, 9 bags)
+    lidar_learn: false        # no learned distance scale (30 Nov: learned x1.06 at an oblique box)
+    lidar_window_deg: 2.0
+    lidar_agree_frac: 0.25    # camera within 25 % of the lidar: same object -> learn the camera's distance scale ...
+    lidar_learn_max_dist_m: 3.0   # ... only from markers this close ...
+    lidar_learn_max_speed: 0.05   # ... while the robot (almost) stands still (field 28 Nov: learning while driving gave pt x1.08)
+    lidar_use_frac: 0.12      # scaled camera within 12 % (or 0.15 m): use the lidar distance (sigma lidar_sigma_m)
+    lidar_sigma_m: 0.05
+    lidar_scale_min_n: 20
     odom_topic: /odom
     imu_topic: /imu/data_raw
     calib_time: 3.0         # s; rover must stand still while the gyro bias is estimated
+    odom_turn_scale: 0.42   # gyro frozen (constant value): turn rate = this x /odom angular.z (bags: odom says 2.4x)
     odom_max_age: 0.5       # s; odom/imu older than this = lost, pose not published
     # EKF (state x, y, heading). distance_sigma_m / bearing_sigma_rad above are the measurement noise R.
     odom_noise_frac: 0.10     # std of travelled distance as a fraction of it (wheel slip)
     pos_process_sigma: 0.03   # m/sqrt(s); slow position diffusion
-    gyro_noise_sigma: 0.02    # rad/sqrt(s); heading random walk
+    gyro_noise_sigma: 0.006   # rad/sqrt(s); heading random walk (joint fit: < 0.005). 0.02 let one marker turn the pose around itself (30 Nov)
     init_pos_sigma: 0.15      # m; uncertainty right after a triangulation anchor
     init_heading_sigma: 0.15  # rad
     gate_chi2: 9.21           # per-marker Mahalanobis^2 gate (chi2 2 dof, 99%)
     max_rejects: 5            # frames with all markers gated out -> re-anchor by triangulation
+    min_pos_sigma: 0.03       # m; the EKF is never more certain than this
+    min_heading_sigma_deg: 0.4
+    look_rate_deg_s: 80.0     # deg/s; pan speed during a look (agent standing still)
+    look_sigma_m: 0.06        # m; a look is good when the pose from its markers together is this certain
+    pan_start_wait_s: 2.0     # s; the pan-tilt starts where the last run left it: time to reach the first angle
+    pan_agree_deg: 6.0        # deg; pan-tilt vs OAK on the same marker: more = servo late, pan-tilt frame dropped
+    reanchor_max_turn_deg: 15.0  # deg; the pan-tilt alone may not turn the heading more than this
 
 
 detection_node:
@@ -98,6 +142,8 @@ detection_node:
     danger_zone_factor: 1.2 # objects within safe_distance * danger_zone_factor are processed
     hist_fov_deg: 120.0     # < 360; total coverage 120 = -60 to +60 degrees
     bin_width_deg: 5.0      # angular width of each bin; must divide hist_fov_deg
+    gap_margin: 0.10        # m; a gap between 2 near objects must be > robot width (0.265) + this, else merged
+    obstacle_inflation: 0.12  # m; each lidar reading = a disc this big (other rovers show only their mast: body hidden)
 
 agent:
   ros__parameters:
@@ -120,14 +166,64 @@ agent:
     ramp: 1.0
     k_theta: 1.5
     rate: 10.0              # Hz
+    stall_s: 4.0            # s; commanded standstill this long (not DONE) -> spin and re-plan (10 s rule)
+    avoid_max_m: 1.2        # m; SIDESTEP longer than this (PASS: + pass_min) -> back to CRUISE (no endless sidestep)
+    robot_half_length: 0.125  # m; last-resort brake: forward speed 0 if a lidar bin is inside the footprint ...
+    robot_half_width: 0.115   # m; rover 25 cm long x 23 cm wide (measured 29 Nov)
+    brake_margin: 0.05        # m; ... + this margin ...
+    brake_time: 0.5           # s; ... over the next brake_time s of driving
 
     # goal
     pose_topic: /field_pose
     goal_name: penalty_mark   # penalty_mark | goal_corner_right | goal_corner_left | penalty_corner_right | penalty_corner_left
-    # goal_x: 3.168           # optional: explicit duck position, overrides goal_name (set both)
+    # goal_x: 3.18            # optional: explicit duck position, overrides goal_name (set both)
     # goal_y: 0.00
-    stop_dist: 0.15           # m; stop this far from the duck
+    stop_dist: 0.03           # m; robot centre this close to the target = DONE (the duck is taken away)
+    approach_dist: 0.6        # m; final approach: speed = k_approach * distance (>= v_min), turn on the spot
+    k_approach: 0.6           # 1/s
+    v_min: 0.05               # m/s
+    turn_in_place_deg: 30.0   # final approach: heading error above this -> turn on the spot first
+    pass_radius: 0.06         # m; this close with the target behind us -> DONE (no circling)
+    approach_pause_s: 0.0     # s; stand still once at approach_dist for a sharp fix (< 10 s rule); 0 = off
     goal_slow_dist: 0.8       # m; drive at v_slow closer than this
-    goal_ignore_radius: 0.35  # m; lidar points this close to the goal are the duck, not an obstacle
+    goal_ignore_radius: 0.0   # m; lidar points this close to the goal are the duck. 0: the duck (4 cm) is below
+                              # the lidar plane, and a rover ON the target must not be ignored
+    obstacle_inflation: 0.12  # m; keep = detection_node.obstacle_inflation
+    park_body_m: 0.17         # m; ANOTHER ROVER = a circle of this radius around the middle of what our lidar sees of it
+                              # (its lidar + servo base, maybe antennas; its 25x23 cm body is below our scan). 0.17 = half
+                              # its diagonal. Field bags 29 Nov: at 0.18 the spot would be 17 cm (penalty) / 8 cm (corner)
+                              # from the target (runs: 29 / 18 cm). 0.18 -> 0.17 on 30 Nov (the target
+                              # itself counted as occupied by 6 mm). TUNING: touches -> 0.18-0.19; closer: see creep_margin
+    park_rover_max_m: 0.35    # m; lidar groups up to this long = one rover; longer (barrier, box, 2 rovers) = per point:
+    park_point_m: 0.17        # m; ... a disc this big around every point
+    park_static_box: [-4.40, 4.40, -2.85, 2.85]  # m; lidar points outside = goal frame/net, barriers, edge boxes:
+    park_static_m: 0.05       # m; ... small discs, NOT rovers (else an empty goal corner looks blocked)
+    park_clearance: 0.115     # m; spot = our centre >= this from the edge of every rover disc (= our half width);
+                              # creep then checks our exact 25x23 footprint against the discs
+    park_radius_max: 1.0      # m; look for a free spot this far around the target
+    park_memory_s: 20.0       # s; parking map memory (raw 360 deg scan; points seen through are removed)
+    park_stop_dist: 0.03      # m; a parking spot counts as reached this close (field 29 Nov: 0.08 stopped 8 cm short)
+    park_decide_m: 1.5        # m; the spot is chosen only this close to the target
+    creep: true               # last 0.7 m to a parking spot: slow (8 cm/s), every command checked against the raw
+                              # lidar (rover circles + creep_margin), no avoidance manoeuvres. false = as before
+    creep_start_m: 0.7
+    creep_v: 0.08
+    creep_look_s: 0.5         # s; creep checks this far ahead (0.8 until 30 Nov: blocked 6 cm before it had to)
+    creep_margin: 0.02        # m; creep keeps every rover circle >= this from our footprint. TUNING closer: 0.01, then 0.005
+    creep_plan: true          # creep follows a planned path past the other rovers (false = straight line, as until 30 Nov)
+    park_side_m: 0.15         # m; switching to the other side of the target costs this much (no front/back flipping)
+    fix_stop_dist: 1.0        # m; near the target on odometry only (no marker > 1 s): a look, ...
+    look_s: 8.0               # s; stand-still look (pan-tilt visits 2+ markers): at most this (rule: 10 s); 0 = no looks
+    look_min_s: 1.5           # s; ... at least this; it ends when localization says done
+    look_dist: 0.7            # m; one look on the way, this far before the target
+    look_max: 2               # looks at the goal before DONE; the second one only if the first one moved us ...
+    look_again_m: 0.10        # m; ... this far
+    still_max_s: 7.0          # s; a look ends when standing still this long (rule: 10 s)
+    fix_stop_every_s: 10.0    # s; ... at most this often
+    park_switch_m: 0.08       # m; change the chosen spot only for one this much closer to the target
     pose_max_age: 0.5         # s; stop the rover if /field_pose is older
-    wait_anchor_s: 8.0        # s; stand still at the start for the first marker fix (stop rule: < 10 s)
+    wait_anchor_s: 3.0        # s; no fix yet when the agent starts (run_mac.sh already waited): stand still this long, then look around
+    search_turn_deg: 60.0     # still no fix: turn on the spot in steps of this (stop & turn) ...
+    search_pause_s: 1.5       # ... standing still this long after each step ...
+    search_max_s: 22.0        # ... for this long (about one full turn) ...; 0 = off
+    explore_m: 1.0            # ... then drive this far towards open space (avoidance on), look again, repeat

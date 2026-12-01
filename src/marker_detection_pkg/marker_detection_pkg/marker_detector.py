@@ -50,6 +50,18 @@ DEFAULTS = {
     # Camera -> robot conversion
     "use_tf": True,             # true: TF (any camera); false: hand-written pan-tilt geometry
     "robot_frame": "base_link",
+    # The camera is mounted slightly turned: a tag straight ahead is measured at +offset. Every
+    # measurement of this camera is turned back by this angle (positive = it sees things too far left).
+    "bearing_offset_deg": 0.0,
+    # True focal length / focal length in camera_info (joint fit of the 29 Nov bags: OAK 1.088, pan-tilt
+    # 0.935). A wrong focal length makes EVERY distance wrong by that factor AND all off-centre angles.
+    "focal_scale": 1.0,
+    # The pan-tilt driver stamps its images too early (bags 29 Nov: 0.32-0.84 s, different at every start
+    # of the camera launch; the OAK is right). With stamp_fix the offset is measured: the smallest
+    # (receive time - stamp) of the last 60 s is the stamp error + capture_latency_s.
+    "stamp_fix": False,
+    "capture_latency_s": 0.01,  # s; real capture time = receive time - this, after the clock difference rover/Mac
+                                # (smallest delay of /ugv/joint_states, stamped correctly; bags 29-30 Nov: 0.00-0.03)
     # Pan-tilt motion gate. /ugv/joint_states holds the COMMANDED pan/tilt (joint_state_publisher
     # merges /ugv/pt_cmd), so TF already shows the target while the servo is still moving.
     # Frames of the pan-tilt camera received before the servo can have arrived are dropped.
@@ -117,10 +129,19 @@ class MarkerDetector(Node):
                 self.camera_matrix = np.array(msg.k).reshape(3, 3)
                 self.dist_coeffs = np.array(msg.d)
                 self.rectification = np.eye(3)
+            self.info_K = self.camera_matrix.copy()          # K for the camera_info resolution
+            self.info_size = (int(msg.width), int(msg.height))
 
+        self.stamp_lags = []      # [(second, smallest receive - stamp in that second)] (stamp_fix)
+        self.clock_lags = []      # same for /ugv/joint_states: clock difference rover/Mac + network
+        self.stamp_error = 0.0    # s; added to the image stamps
         self.motion_until = float("-inf")   # node time (s) until which pan-tilt frames are dropped
 
         def update_joint_positions(msg):
+            sent = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            if sent > 0:
+                now = self.now_s()
+                self.clock_lags = self.__track_lag(self.clock_lags, now - sent, now)
             step = 0.0
             for name, position in zip(msg.name, msg.position):
                 if name in PAN_TILT_JOINTS and name in self.joint_positions:
@@ -153,6 +174,9 @@ class MarkerDetector(Node):
             self.raw_qos_timer = self.create_timer(1.0, self.__subscribe_raw)
             self.__subscribe_raw()
         self.publisher_ = self.create_publisher(DetectionArray, self.detections_topic, 10)
+        # frames taken while the pan-tilt moves: not used for the pose (the angle is uncertain), but
+        # localization stops the camera on a marker glimpsed this way instead of sweeping past it
+        self.moving_publisher = self.create_publisher(DetectionArray, self.detections_topic + "_moving", 10)
         self.bb_publisher = self.create_publisher(Image, self.bb_image_topic, 1)
         self.get_logger().info(
             f"camera: {self.image_topic}{'/compressed' if self.use_compressed else ''} -> {self.detections_topic}"
@@ -181,6 +205,28 @@ class MarkerDetector(Node):
 
     def now_s(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
+
+    @staticmethod
+    def __track_lag(lags, lag, received):
+        """Smallest delay per second, of the last 60 s."""
+        second = int(received)
+        if lags and lags[-1][0] == second:
+            return lags[:-1] + [(second, min(lag, lags[-1][1]))]
+        return [e for e in lags if e[0] > second - 60] + [(second, lag)]
+
+    def fix_stamp(self, header, received):
+        """Image stamps that are too early (see stamp_fix): put the real capture time in the header."""
+        stamp = header.stamp.sec + header.stamp.nanosec * 1e-9
+        if not self.stamp_fix or stamp <= 0:
+            return
+        self.stamp_lags = self.__track_lag(self.stamp_lags, received - stamp, received)
+        clock = min((e[1] for e in self.clock_lags), default=0.0)
+        error = min(e[1] for e in self.stamp_lags) - clock - self.capture_latency_s
+        error = error if abs(error) > 0.10 else 0.0      # a normal latency: the stamps are right
+        if abs(error - self.stamp_error) > 0.05:
+            self.get_logger().info(f"image stamps of {self.image_topic} are {error:.2f} s too early: corrected")
+        self.stamp_error = error
+        header.stamp = Time(nanoseconds=int(round((stamp + error) * 1e9))).to_msg()
 
     def __load_config(self):
         """
@@ -263,7 +309,8 @@ class MarkerDetector(Node):
         # calibration=false: the frame was already undistorted in __preprocessing (__undistort)
         image = gray_image
         if have_calibration:
-            camera_params = ( float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2]))
+            camera_params = ( float(K[0, 0]) * self.focal_scale, float(K[1, 1]) * self.focal_scale,
+                              float(K[0, 2]), float(K[1, 2]))
 
         image = np.ascontiguousarray(image)
         tags = []
@@ -325,16 +372,29 @@ class MarkerDetector(Node):
                 continue
 
             position_camera = self.rectification.T @ position_camera
+            # the tag's normal towards the camera (AprilTag z points INTO the tag), same rotations
+            normal_camera = self.rectification.T @ (-np.asarray(tag.pose_R)[:, 2])
+            yaw = float("nan")
             if camera_pose is not None:
                 rotation, translation = camera_pose
                 position_robot = rotation @ position_camera + translation
+                normal_robot = rotation @ normal_camera
+                yaw = float(np.arctan2(normal_robot[1], normal_robot[0]))
             else:
                 position_robot = self.camera_to_robot( position_camera, pan, tilt )
+            if self.bearing_offset_deg:
+                c, s_ = np.cos(np.deg2rad(-self.bearing_offset_deg)), np.sin(np.deg2rad(-self.bearing_offset_deg))
+                x_, y_ = position_robot[0], position_robot[1]
+                position_robot = np.array([c * x_ - s_ * y_, s_ * x_ + c * y_, position_robot[2]])
+                if np.isfinite(yaw):
+                    yaw = float(np.arctan2(np.sin(yaw - np.deg2rad(self.bearing_offset_deg)),
+                                           np.cos(yaw - np.deg2rad(self.bearing_offset_deg))))
             detection = Detection()
             detection.id = int(tag.tag_id)
             detection.family = tag.tag_family.decode()
             detection.dist = self.calculate_marker_distance(position_robot)
             detection.theta = self.calculate_marker_angle(position_robot)
+            detection.yaw = yaw
             detection_array.detections.append(detection)
 
         return detection_array
@@ -345,12 +405,16 @@ class MarkerDetector(Node):
         Image subscriber callback (``/image_rect`` or ``/image_raw``, raw or compressed).
         """
         try:
+            self.fix_stamp(msg.header, self.now_s())
             colour, gray = self.__preprocessing(msg)
             if gray is not None:
                 self.detections = self.detect(gray_image=gray, header=msg.header)
                 if self.__camera_moving(msg.header):
-                    # bearings would use the commanded pan, not where the camera really looked
-                    self.detections.detections = []
+                    # bearings would use the commanded pan, not where the camera really looked:
+                    # only a hint for the camera aiming, not for the pose
+                    if self.detections.detections:
+                        self.moving_publisher.publish(self.detections)
+                    self.detections = DetectionArray(header=self.detections.header)
                 self.publisher_.publish(self.detections) # publishing right after detections
                 if self.bb_show:
                     self.publisher_bb_image(msg.header, colour)
@@ -424,10 +488,29 @@ class MarkerDetector(Node):
             return None, None
         if colour is None:
             return None, None
+        self.__match_intrinsics(colour.shape[1], colour.shape[0])
         colour = self.__undistort(colour)
         gray = cv2.cvtColor(colour, cv2.COLOR_BGR2GRAY)   # apriltag works with B/W images
         # gray = self.__image_filter(img=gray)
         return colour, gray
+
+    def __match_intrinsics(self, w, h):
+        """camera_info made for another resolution than the image (e.g. 1920x1080 vs 1280x720):
+        K must be scaled with the image, else EVERY distance is wrong by the same factor."""
+        size = getattr(self, "info_size", None)
+        if size is None or self.camera_matrix is None or size[0] <= 0 or size[1] <= 0:
+            return
+        if (w, h) == size:
+            return
+        K = self.info_K.copy()
+        K[0, :] *= w / size[0]
+        K[1, :] *= h / size[1]
+        self.camera_matrix = K
+        if not getattr(self, "_k_warned", False):
+            self._k_warned = True
+            self.get_logger().warning(
+                f"camera_info is {size[0]}x{size[1]} but the image is {w}x{h}: K scaled to the image "
+                f"(fx {self.info_K[0, 0]:.0f} -> {K[0, 0]:.0f}). Without this all distances were off.")
 
     def __undistort(self, img: np.ndarray) -> np.ndarray:
         """
