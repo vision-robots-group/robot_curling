@@ -32,6 +32,6 @@ starts driving and stops at DONE. The rover plays one sound at a time: a phrase 
 continues from the same second. Change the texts in `make_sounds.py` (PHRASES) and run it again.
 
 **Check** (no sound, prints what would play): `python3 tools/sound/sound_node.py --dry-run`.
-Wrong speaker / no sound: the rover's driver uses ALSA device `plughw:3,0`; another one:
-`--device plughw:2,0` in `run_mac.sh` (`start sound ...`). Test on the rover: `rover.sh shell`, then
-`aplay -D plughw:3,0 /home/ws/ugv_ws/sounds/done_1.wav`. The sound log: `logs/run_*/sound.log`.
+No sound: the USB speaker is `plughw:CARD=Device,DEV=0` ("USB PnP Audio Device" in `aplay -l`; `plughw:3,0` = the
+Jetson's internal chip plays without an error but is silent). Another speaker: `--device ...` default in
+`sound_node.py`. Test from the Mac: `ssh rover-docker "aplay -D plughw:CARD=Device,DEV=0 /home/ws/ugv_ws/sounds/done_2.wav"`. The sound log: `logs/run_*/sound.log`.

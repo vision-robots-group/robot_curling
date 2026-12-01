@@ -253,7 +253,7 @@ else
 fi
 echo "[run_mac] tail a log:  tail -f $LOGDIR/agent.log"
 
-# stop everything if any node dies (the bag and the viewer may stop on their own: ignored)
+# stop everything if any node dies (the bag, the viewer and the sound may stop on their own: ignored)
 DONE_SHOWN=0
 while true; do
     if [ "$DONE_SHOWN" = 0 ] && grep -q -- '-> DONE' "$LOGDIR/agent.log" 2>/dev/null; then
@@ -263,7 +263,7 @@ while true; do
         echo "Ctrl-C, then start the next run."
     fi
     for ((i = 0; i < ${#PIDS[@]}; i++)); do
-        case "${NAMES[$i]}" in viewer|bag) continue ;; esac
+        case "${NAMES[$i]}" in viewer|bag|sound) continue ;; esac
         if ! alive "${PIDS[$i]}"; then
             echo "[run_mac] ${NAMES[$i]} exited: stopping all. See $LOGDIR/${NAMES[$i]}.log"
             exit 1

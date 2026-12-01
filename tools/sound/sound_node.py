@@ -23,6 +23,7 @@ import wave
 import rclpy
 from geometry_msgs.msg import Twist
 from rcl_interfaces.msg import Log
+from rclpy.executors import ExternalShutdownException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WAV = os.path.join(HERE, 'wav')
@@ -106,7 +107,8 @@ class Player:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--player', choices=('rover', 'mac'), default='rover')
-    ap.add_argument('--device', default='plughw:3,0', help="rover ALSA device (the rover's driver uses plughw:3,0)")
+    ap.add_argument('--device', default='plughw:CARD=Device,DEV=0',
+                    help='rover ALSA device: the USB speaker by name (aplay -l: "USB PnP Audio Device"); card 3 is silent')
     ap.add_argument('--max-phrases', type=int, default=2, help='phrases while driving (+1 at DONE)')
     ap.add_argument('--gap', type=float, default=15.0, help='s between phrases')
     ap.add_argument('--no-song', action='store_true')
@@ -172,8 +174,9 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, on_term)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.2)    # wakes up often: stops (and silences the song) at once
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         player.stop_song()
